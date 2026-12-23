@@ -168,9 +168,13 @@ def extraer_tier_de_rol(nombre_rol: str) -> str | None:
 
 
 def miembro_tiene_ht3_plus(member: discord.Member) -> list[str]:
-    """Devuelve los roles MT3+ que posee el miembro (ignorando roles de tester o ping)."""
+    """Devuelve los roles MT3+ exactos del miembro (excluye @everyone, testers y pings)."""
+    if not isinstance(member, discord.Member):
+        return []
     encontrados = []
     for rol in member.roles:
+        if rol.is_default():
+            continue
         nombre = rol.name.lower()
         if "tester" in nombre or "ping" in nombre:
             continue
@@ -1633,8 +1637,9 @@ class SolicitudHT3Modal(discord.ui.Modal, title="Solicitar Test HT3+"):
 
     async def on_submit(self, interaction: discord.Interaction):
         guild = interaction.guild
-        roles_ht3 = miembro_tiene_ht3_plus(interaction.user)
-        if not roles_ht3 and not es_staff(interaction.user):
+        miembro = guild.get_member(interaction.user.id) if guild else None
+        roles_ht3 = miembro_tiene_ht3_plus(miembro or interaction.user)
+        if not roles_ht3:
             return await interaction.response.send_message(
                 "❌ Ya no cumples con el requisito de tener un rol **MT3 o superior**.",
                 ephemeral=True,
@@ -1688,7 +1693,7 @@ class SolicitudHT3Modal(discord.ui.Modal, title="Solicitar Test HT3+"):
                 "\u200b\n"
                 f"• **Jugador:** {interaction.user.mention}\n"
                 f"• **Nick / Región:** `{nick}` (`{region}`)\n"
-                f"• **Roles MT3+ actuales:** {', '.join(f'`{r}`' for r in roles_ht3) if roles_ht3 else '`Staff`'}\n"
+                f"• **Roles MT3+ actuales:** {', '.join(f'`{r}`' for r in roles_ht3)}\n"
                 f"• **Horario:** {horario}"
             ),
             color=discord.Color.gold(),
@@ -1780,10 +1785,12 @@ class SolicitudHT3View(discord.ui.View):
         custom_id="ht3_solicitar",
     )
     async def solicitar(self, interaction: discord.Interaction, button: discord.ui.Button):
-        roles_ht3 = miembro_tiene_ht3_plus(interaction.user)
-        if not roles_ht3 and not es_staff(interaction.user):
+        miembro = interaction.guild.get_member(interaction.user.id) if interaction.guild else None
+        roles_ht3 = miembro_tiene_ht3_plus(miembro or interaction.user)
+        if not roles_ht3:
             return await interaction.response.send_message(
-                "🔒 Este canal es exclusivo para usuarios que ya tienen al menos un rol **MT3 o superior** en alguna modalidad.",
+                "🔒 Acceso denegado: necesitas tener al menos un rol **MT3** o superior "
+                "(`MT3`, `HT3`, `LT2`, `MT2`, `HT2`, `LT1`, `MT1`, `HT1`) en alguna modalidad.",
                 ephemeral=True,
             )
         await interaction.response.send_modal(SolicitudHT3Modal())
