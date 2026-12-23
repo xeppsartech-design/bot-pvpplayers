@@ -302,11 +302,13 @@ def escapar_ilike(texto: str) -> str:
     return texto.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
-async def obtener_registro_supabase(user_id: int, refrescar_mojang: bool = False):
+async def obtener_registro_supabase(
+    user_id: int, refrescar_mojang: bool = False, timeout_seg: float = 12.0
+):
     """Lee el perfil en discord_profiles. Si es Premium y refrescar_mojang=True, actualiza su nick en vivo."""
     if not SUPABASE_URL or not SUPABASE_KEY:
         return None
-    timeout = aiohttp.ClientTimeout(total=12)
+    timeout = aiohttp.ClientTimeout(total=timeout_seg)
     try:
         async with aiohttp.ClientSession(timeout=timeout) as session:
             async with session.get(
@@ -483,6 +485,27 @@ async def registrar_o_actualizar_perfil(user_id: int, nick: str, region: str):
 
     try:
         async with aiohttp.ClientSession(timeout=timeout) as session:
+            # 0. Bloquear si este Discord ya tiene una cuenta Premium vinculada
+            async with session.get(
+                f"{SUPABASE_URL}/rest/v1/discord_profiles"
+                f"?discord_id=eq.{discord_str}&select=username,region,mc_uuid,is_premium",
+                headers=headers_supabase(),
+            ) as resp:
+                if resp.status == 200:
+                    propios = await resp.json()
+                    if propios and propios[0].get("is_premium"):
+                        nick_act = propios[0].get("username", nick)
+                        uuid_act = propios[0].get("mc_uuid")
+                        return (
+                            False,
+                            f"🔒 Ya tienes tu cuenta **💎 Premium** vinculada permanentemente como **`{nick_act}`**.\n"
+                            f"No puedes volver a registrarla — si cambias de nick en Minecraft, la web se actualizará sola.\n"
+                            f"*(Si te equivocaste al registrarte, pídele ayuda al Staff).*",
+                            True,
+                            nick_act,
+                            uuid_act,
+                        )
+
             # Detección automática contra Mojang
             mc_uuid, nick_oficial = await consultar_mojang_por_nick(session, nick)
             es_premium = bool(mc_uuid)
@@ -603,13 +626,13 @@ async def registrar_o_actualizar_perfil(user_id: int, nick: str, region: str):
                             nota_web = "\n🌐 Tu perfil en la página web quedó sincronizado."
 
         tipo_txt = (
-            "💎 **Premium detectado** *(Auto-Sync activado: si cambias de nick en Minecraft, la web se actualizará sola)*"
+            "💎 **Premium detectado** *(vinculación permanente + Auto-Sync activado: si cambias de nick en Minecraft, la web se actualizará sola)*"
             if es_premium
             else "🎮 **No-Premium detectado** *(si cambias de nick, actualízalo aquí mismo para conservar tus tiers)*"
         )
         return (
             True,
-            f"✅ Registro guardado correctamente:\n• **Nick:** `{nick}`\n• **Región:** `{region}`\n• **Estado:** {tipo_txt}{nota_web}",
+            f"✅ ¡Perfil vinculado con éxito!\n• **Nick:** `{nick}`\n• **Región:** `{region}`\n• **Estado:** {tipo_txt}{nota_web}",
             es_premium,
             nick,
             mc_uuid,
@@ -796,17 +819,51 @@ async def guardar_tier_supabase(
 # ==========================================
 # EMBEDS
 # ==========================================
-def embed_panel_registro() -> discord.Embed:
-    return discord.Embed(
-        title="📝 Registro de Jugadores — PvP Players",
+def embed_panel_registro(guild: discord.Guild = None) -> discord.Embed:
+    embed = discord.Embed(
+        title="⚔️ ¡Crea tu Perfil en PvP Players!",
         description=(
-            "Antes de entrar a cualquier **Waitlist**, registra tu **Nick exacto de Minecraft** y tu **Región**.\n\n"
-            "• El bot detecta automáticamente si tu cuenta es **💎 Premium** o **🎮 No-Premium**.\n"
-            "• Si eres **Premium** y te cambias el nick en Minecraft, la página web se actualizará sola sin que tengas que hacer nada.\n"
-            "• Si eres **No-Premium** y cambias de nick o región, vuelve aquí y actualízalo para conservar todos tus tiers sin duplicar tu perfil."
+            "¿Listo para demostrar tu nivel y escalar en el ranking oficial?\n"
+            "Vincula tu cuenta en **5 segundos** para desbloquear todas las **Waitlists** y aparecer en la Tierlist."
         ),
-        color=discord.Color.blurple(),
+        color=discord.Color.from_rgb(245, 176, 65),
     )
+    embed.add_field(
+        name="💎 ¿Eres Premium?",
+        value=(
+            "Te detectamos automáticamente. Vinculación **única y permanente**: "
+            "si cambias de nick en Minecraft, **tu perfil web se actualiza solo**."
+        ),
+        inline=True,
+    )
+    embed.add_field(
+        name="🎮 ¿Eres No-Premium?",
+        value=(
+            "Tus tiers quedan seguros en tu Discord. "
+            "Si cambias de nick o región, **actualízalo aquí cuando quieras**."
+        ),
+        inline=True,
+    )
+    embed.add_field(
+        name="🚀 ¿Cómo empiezo?",
+        value=(
+            "1️⃣ Pulsa **✨ Vincular Cuenta** aquí abajo.\n"
+            "2️⃣ Escribe tu **Nick exacto de Minecraft** y tu **Región** (`SA`, `NA`, `EU`...).\n"
+            "3️⃣ ¡Listo! Entra a cualquier waitlist y empieza a subir de tier."
+        ),
+        inline=False,
+    )
+
+    if guild and guild.icon:
+        embed.set_thumbnail(url=guild.icon.url)
+        embed.set_footer(
+            text="PvP Players • Vinculación rápida y segura",
+            icon_url=guild.icon.url,
+        )
+    else:
+        embed.set_footer(text="PvP Players • Vinculación rápida y segura")
+
+    return embed
 
 
 def embed_waitlist_cerrada(modo_display: str, rol_tester: discord.Role | None) -> discord.Embed:
@@ -936,7 +993,7 @@ def jugador_tiene_test_activo(guild: discord.Guild, user_id: int) -> discord.Tex
 # ==========================================
 # MODALES (REGISTRO Y ENTREGAR TIER)
 # ==========================================
-class RegistroModal(discord.ui.Modal, title="Registro de Minecraft"):
+class RegistroModal(discord.ui.Modal, title="Vincular Cuenta de Minecraft"):
     nick_input = discord.ui.TextInput(
         label="Nick exacto de Minecraft",
         placeholder="Ej: Notch (sin espacios)",
@@ -969,7 +1026,7 @@ class RegistroModal(discord.ui.Modal, title="Registro de Minecraft"):
         if ok:
             avatar_ref = mc_uuid if (es_premium and mc_uuid) else nick_final
             embed = discord.Embed(
-                title="✅ Datos Registrados",
+                title="✨ Perfil Vinculado",
                 description=mensaje,
                 color=discord.Color.teal() if es_premium else discord.Color.green(),
             )
@@ -1153,15 +1210,25 @@ class RegistroView(discord.ui.View):
         super().__init__(timeout=None)
 
     @discord.ui.button(
-        label="📝 Registrarse / Cambiar Nick",
+        label="✨ Vincular Cuenta",
         style=discord.ButtonStyle.success,
         custom_id="reg_abrir_modal",
     )
     async def abrir_registro(self, interaction: discord.Interaction, button: discord.ui.Button):
+        perfil = await obtener_registro_supabase(
+            interaction.user.id, refrescar_mojang=False, timeout_seg=2.0
+        )
+        if perfil and perfil.get("is_premium"):
+            return await interaction.response.send_message(
+                f"🔒 Ya tienes tu cuenta **💎 Premium** vinculada permanentemente como **`{perfil['username']}`** (`{perfil['region']}`).\n"
+                f"No necesitas volver a registrarte: si cambias de nick en Minecraft, la web se actualizará sola.\n"
+                f"*(Si hubo un error al vincular tu cuenta, contacta al Staff).*",
+                ephemeral=True,
+            )
         await interaction.response.send_modal(RegistroModal())
 
     @discord.ui.button(
-        label="👤 Ver mis datos",
+        label="🪪 Ver mi Perfil",
         style=discord.ButtonStyle.secondary,
         custom_id="reg_ver_perfil",
     )
@@ -1170,17 +1237,17 @@ class RegistroView(discord.ui.View):
         perfil = await obtener_registro_supabase(interaction.user.id, refrescar_mojang=True)
         if not perfil:
             return await interaction.followup.send(
-                "ℹ️ Todavía no te has registrado. Pulsa **📝 Registrarse / Cambiar Nick**.",
+                "ℹ️ Todavía no has vinculado tu cuenta. Pulsa **✨ Vincular Cuenta** para empezar.",
                 ephemeral=True,
             )
         nick = perfil["username"]
         region = perfil["region"]
         es_prem = bool(perfil.get("is_premium"))
-        tipo = "💎 Premium (Auto-Sync activo)" if es_prem else "🎮 No-Premium"
+        tipo = "💎 Premium (Permanente • Auto-Sync activo)" if es_prem else "🎮 No-Premium"
         avatar_ref = perfil["mc_uuid"] if (es_prem and perfil.get("mc_uuid")) else nick
 
         embed = discord.Embed(
-            title="👤 Tu Registro Actual",
+            title="🪪 Tu Perfil en PvP Players",
             description=f"**Nick de Minecraft:** `{nick}`\n**Región:** `{region}`\n**Cuenta:** {tipo}",
             color=discord.Color.teal() if es_prem else discord.Color.blurple(),
         )
@@ -1336,7 +1403,7 @@ class WaitlistView(discord.ui.View):
             ch_reg = buscar_canal_por_nombre(guild, "registro")
             mencion_reg = ch_reg.mention if ch_reg else "`#registro`"
             return await interaction.followup.send(
-                f"⚠️ Primero debes registrar tu **Nick de Minecraft** y **Región** en {mencion_reg} antes de unirte a una waitlist.",
+                f"⚠️ Primero vincula tu **Nick de Minecraft** y **Región** en {mencion_reg} para poder unirte.",
                 ephemeral=True,
             )
 
@@ -1650,7 +1717,7 @@ async def registro(ctx: commands.Context):
         pass
 
     await ctx.channel.send(
-        embed=embed_panel_registro(),
+        embed=embed_panel_registro(ctx.guild),
         view=RegistroView(),
     )
 
@@ -1704,6 +1771,36 @@ async def nopremium(ctx: commands.Context, miembro: discord.Member = None):
         )
     except Exception as e:
         await ctx.send(f"⚠️ Error actualizando en Supabase: `{e}`")
+
+
+@bot.command()
+async def resetregistro(ctx: commands.Context, miembro: discord.Member = None):
+    """Permite a un usuario volver a vincular su cuenta sin borrar sus tiers."""
+    if not es_staff(ctx.author):
+        return await ctx.send("❌ Solo Staff puede usar `!resetregistro`.")
+    if not miembro:
+        return await ctx.send("⚠️ Uso correcto: `!resetregistro @usuario`")
+    if not SUPABASE_URL or not SUPABASE_KEY:
+        return await ctx.send("❌ Falta `SUPABASE_KEY` en Render.")
+
+    discord_str = str(miembro.id)
+    timeout = aiohttp.ClientTimeout(total=15)
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            await session.delete(
+                f"{SUPABASE_URL}/rest/v1/discord_profiles?discord_id=eq.{discord_str}",
+                headers=headers_supabase(),
+            )
+            await session.patch(
+                f"{SUPABASE_URL}/rest/v1/players?discord_id=eq.{discord_str}",
+                headers=headers_supabase(),
+                json={"mc_uuid": None, "is_premium": False},
+            )
+        await ctx.send(
+            f"🔓 Registro de {miembro.mention} reiniciado. Ya puede volver a vincular su cuenta en `#registro`."
+        )
+    except Exception as e:
+        await ctx.send(f"⚠️ Error reiniciando registro en Supabase: `{e}`")
 
 
 @bot.command()
