@@ -56,7 +56,7 @@ TIERS_VALIDOS = [
 ]
 
 HIGH_TIERS = {"HT3", "LT2", "MT2", "HT2", "LT1", "MT1", "HT1"}
-TIERS_HT3_PLUS = {"HT3", "LT2", "MT2", "HT2", "LT1", "MT1", "HT1"}
+TIERS_REQUISITO_HT3 = {"MT3", "HT3", "LT2", "MT2", "HT2", "LT1", "MT1", "HT1"}
 REACCIONES_RESULTADO = ["👑", "🔥", "⚔️", "💀", "👏", "🎉"]
 
 intents = discord.Intents.default()
@@ -168,14 +168,14 @@ def extraer_tier_de_rol(nombre_rol: str) -> str | None:
 
 
 def miembro_tiene_ht3_plus(member: discord.Member) -> list[str]:
-    """Devuelve los roles HT3+ que posee el miembro (ignorando roles de tester o ping)."""
+    """Devuelve los roles MT3+ que posee el miembro (ignorando roles de tester o ping)."""
     encontrados = []
     for rol in member.roles:
         nombre = rol.name.lower()
         if "tester" in nombre or "ping" in nombre:
             continue
         codigo = extraer_tier_de_rol(rol.name)
-        if codigo in TIERS_HT3_PLUS:
+        if codigo in TIERS_REQUISITO_HT3:
             encontrados.append(rol.name)
     return encontrados
 
@@ -1249,9 +1249,9 @@ def embed_panel_ht3() -> discord.Embed:
         title="👑 Solicitud de Test — HT3 o Superior",
         description=(
             "\u200b\n"
-            "Canal exclusivo para jugadores que ya cuentan con **cualquier rol HT3+** "
-            "(`HT3`, `LT2`, `MT2`, `HT2`, `LT1`, `MT1` o `HT1`) en alguna modalidad.\n\n"
-            "• **Requisitos:** tener al menos un rol HT3+ y cuenta verificada en `#registro`.\n"
+            "Canal exclusivo para jugadores que ya cuentan con **cualquier rol MT3 o superior** "
+            "(`MT3`, `HT3`, `LT2`, `MT2`, `HT2`, `LT1`, `MT1` o `HT1`) en alguna modalidad.\n\n"
+            "• **Requisitos:** tener al menos un rol **MT3+** y cuenta verificada en `#registro`.\n"
             "• **Proceso:** al enviar tu solicitud se abrirá una sala privada con Owners/Admins.\n"
             "• **Publicación:** los resultados HT3+ se gestionan por administración y se reflejan en la web."
         ),
@@ -1636,7 +1636,7 @@ class SolicitudHT3Modal(discord.ui.Modal, title="Solicitar Test HT3+"):
         roles_ht3 = miembro_tiene_ht3_plus(interaction.user)
         if not roles_ht3 and not es_staff(interaction.user):
             return await interaction.response.send_message(
-                "❌ Ya no cumples con el requisito de tener un rol **HT3+**.",
+                "❌ Ya no cumples con el requisito de tener un rol **MT3 o superior**.",
                 ephemeral=True,
             )
 
@@ -1688,7 +1688,7 @@ class SolicitudHT3Modal(discord.ui.Modal, title="Solicitar Test HT3+"):
                 "\u200b\n"
                 f"• **Jugador:** {interaction.user.mention}\n"
                 f"• **Nick / Región:** `{nick}` (`{region}`)\n"
-                f"• **Roles HT3+ actuales:** {', '.join(f'`{r}`' for r in roles_ht3) if roles_ht3 else '`Staff`'}\n"
+                f"• **Roles MT3+ actuales:** {', '.join(f'`{r}`' for r in roles_ht3) if roles_ht3 else '`Staff`'}\n"
                 f"• **Horario:** {horario}"
             ),
             color=discord.Color.gold(),
@@ -1783,7 +1783,7 @@ class SolicitudHT3View(discord.ui.View):
         roles_ht3 = miembro_tiene_ht3_plus(interaction.user)
         if not roles_ht3 and not es_staff(interaction.user):
             return await interaction.response.send_message(
-                "🔒 Este canal es exclusivo para usuarios que ya tienen al menos un rol **HT3+** en alguna modalidad.",
+                "🔒 Este canal es exclusivo para usuarios que ya tienen al menos un rol **MT3 o superior** en alguna modalidad.",
                 ephemeral=True,
             )
         await interaction.response.send_modal(SolicitudHT3Modal())
@@ -2409,7 +2409,7 @@ async def registro(ctx: commands.Context):
 
 @bot.command()
 async def panelht3(ctx: commands.Context):
-    """Publica el panel exclusivo para solicitudes de test HT3+."""
+    """Publica el panel exclusivo para solicitudes de test HT3+ (requisito MT3+)."""
     if not es_staff(ctx.author):
         return await ctx.send("❌ No tienes permisos para usar `!panelht3`.")
     try:
