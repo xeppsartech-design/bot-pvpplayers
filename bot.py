@@ -23,6 +23,7 @@ BOT_STATUS_TEXT = "PvP Players Tierlist"  # Texto del estado "Viendo ..."
 LIMITE_COLA_DEFAULT = 20                  # Tope de jugadores por waitlist
 COOLDOWN_NORMAL_HORAS = 72                # 3 días tras terminar test
 COOLDOWN_AFK_HORAS = 6                    # 6 horas por AFK
+COOLDOWN_HT3_HORAS = 168                  # 7 días (1 semana) tras test HT3+
 SYNC_PREMIUM_HORAS = 6                    # Cada cuántas horas revisa cambios de nick en Mojang
 
 # Paleta estilo PvPTiers
@@ -1290,6 +1291,7 @@ def embed_panel_ht3() -> discord.Embed:
             "(`MT3`, `HT3`, `LT2`, `MT2`, `HT2`, `LT1`, `MT1` o `HT1`) en alguna modalidad.\n\n"
             "• **Requisitos:** tener al menos un rol **MT3+** y cuenta verificada en `#registro`.\n"
             "• **Proceso:** pulsa el botón y selecciona en el menú la modalidad donde tienes **MT3+** para abrir tu sala privada.\n"
+            "• **Cooldown:** tras finalizar un test HT3+, deberás esperar **1 semana** para volver a solicitar otro.\n"
             "• **Publicación:** los resultados HT3+ se gestionan por administración y se reflejan en la web."
         ),
         color=discord.Color.gold(),
@@ -1711,6 +1713,88 @@ class RegistroView(discord.ui.View):
         await interaction.followup.send(embed=embed, ephemeral=True)
 
 
+class HT3ChannelView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(
+        label="Finalizar Test (CD 7d)",
+        style=discord.ButtonStyle.success,
+        custom_id="ht3_finalizar",
+    )
+    async def finalizar(self, interaction: discord.Interaction, button: discord.ui.Button):
+        topic = parsear_topic(interaction.channel.topic)
+        if "uid" not in topic:
+            return await interaction.response.send_message(
+                "❌ No encontré los datos de este ticket HT3+.", ephemeral=True
+            )
+
+        user_id = int(topic["uid"])
+        slug_modo = topic.get("mode", "ht3")
+        nombre_modo = MODOS_SUPABASE.get(slug_modo, slug_modo.upper())
+
+        roles_tester = obtener_roles_tester_modalidad(interaction.guild, slug_modo)
+        es_tester_modo = any(r in interaction.user.roles for r in roles_tester)
+        if not es_staff(interaction.user) and not es_tester_modo:
+            return await interaction.response.send_message(
+                "❌ Solo un Tester de esta modalidad o Staff puede finalizar este test.",
+                ephemeral=True,
+            )
+
+        await interaction.response.defer(ephemeral=True)
+        fin = await aplicar_cooldown(interaction.guild, user_id, "ht3", COOLDOWN_HT3_HORAS)
+        ts = int(fin.timestamp())
+
+        await enviar_log(
+            interaction.guild,
+            f"👑 Test HT3+ Finalizado — {nombre_modo}",
+            (
+                f"**Jugador:** <@{user_id}>\n"
+                f"**Finalizado por:** {interaction.user.mention}\n"
+                f"**Cooldown HT3+:** 1 semana (termina <t:{ts}:f>)"
+            ),
+            color=discord.Color.gold(),
+        )
+        await interaction.followup.send(
+            f"✅ Cooldown de **7 días** aplicado a <@{user_id}> para solicitudes HT3+. Cerrando canal...",
+            ephemeral=True,
+        )
+        try:
+            await interaction.channel.send(
+                f"👑 Test HT3+ finalizado por {interaction.user.mention}. "
+                f"<@{user_id}> podrá volver a solicitar un test HT3+ <t:{ts}:R>. Cerrando canal en 5 segundos..."
+            )
+            await asyncio.sleep(5)
+            await interaction.channel.delete(reason="Test HT3+ finalizado")
+        except Exception:
+            pass
+
+    @discord.ui.button(
+        label="Cancelar (Sin CD)",
+        style=discord.ButtonStyle.danger,
+        custom_id="ht3_cancelar",
+    )
+    async def cancelar(self, interaction: discord.Interaction, button: discord.ui.Button):
+        topic = parsear_topic(interaction.channel.topic)
+        slug_modo = topic.get("mode", "ht3")
+        roles_tester = obtener_roles_tester_modalidad(interaction.guild, slug_modo)
+        es_tester_modo = any(r in interaction.user.roles for r in roles_tester)
+        if not es_staff(interaction.user) and not es_tester_modo:
+            return await interaction.response.send_message(
+                "❌ Solo un Tester de esta modalidad o Staff puede cancelar este ticket.",
+                ephemeral=True,
+            )
+
+        await interaction.response.defer(ephemeral=True)
+        await interaction.followup.send("Cancelando solicitud HT3+ sin cooldown...", ephemeral=True)
+        try:
+            await interaction.channel.send("❌ Solicitud HT3+ cancelada (sin cooldown). Cerrando en 5 segundos...")
+            await asyncio.sleep(5)
+            await interaction.channel.delete(reason="Solicitud HT3+ cancelada")
+        except Exception:
+            pass
+
+
 class SeleccionModalidadHT3Select(discord.ui.Select):
     def __init__(self, opciones_ht3: list[tuple[str, str, str]], categoria_id: int | None):
         self.mapa_opciones = {
@@ -1800,6 +1884,7 @@ class SeleccionModalidadHT3Select(discord.ui.Select):
                 name=f"ht3-{slug_modo}-{nombre_limpio}",
                 category=categoria,
                 overwrites=overwrites,
+                topic=construir_topic({"uid": interaction.user.id, "mode": slug_modo}),
                 reason=f"Solicitud HT3+ ({gm_display}) de {interaction.user}",
             )
         except discord.Forbidden:
@@ -1829,6 +1914,7 @@ class SeleccionModalidadHT3Select(discord.ui.Select):
         await canal_ht3.send(
             content=contenido_ping,
             embed=embed_ticket,
+            view=HT3ChannelView(),
             allowed_mentions=discord.AllowedMentions(users=True, roles=True),
         )
         await enviar_log(
@@ -1858,6 +1944,15 @@ class SolicitudHT3View(discord.ui.View):
         custom_id="ht3_solicitar",
     )
     async def solicitar(self, interaction: discord.Interaction, button: discord.ui.Button):
+        fin_cd = obtener_cooldown(interaction.user.id, "ht3")
+        if fin_cd:
+            ts = int(fin_cd.timestamp())
+            return await interaction.response.send_message(
+                f"⏳ Ya realizaste un test **HT3+** recientemente.\n"
+                f"Podrás volver a solicitar otro <t:{ts}:R> (<t:{ts}:f>).",
+                ephemeral=True,
+            )
+
         guild = interaction.guild
         miembro = guild.get_member(interaction.user.id) if guild else None
         opciones_ht3 = obtener_modalidades_ht3_plus(guild, miembro or interaction.user) if guild else []
@@ -2444,7 +2539,7 @@ async def cooldowns(ctx: commands.Context, miembro: discord.Member = None):
         try:
             fin = datetime.fromisoformat(iso_str)
             if fin > ahora:
-                nombre_modo = MODOS_SUPABASE.get(modo_id, modo_id.upper())
+                nombre_modo = "HT3+ (Global)" if modo_id == "ht3" else MODOS_SUPABASE.get(modo_id, modo_id.upper())
                 ts = int(fin.timestamp())
                 activos.append((modo_id, f"• **{nombre_modo}:** termina <t:{ts}:R> (<t:{ts}:f>)"))
             else:
@@ -2871,12 +2966,15 @@ async def quitarcooldown(ctx: commands.Context, miembro: discord.Member = None, 
     if not es_staff(ctx.author) and not any("tester" in r.name.lower() for r in ctx.author.roles):
         return await ctx.send("❌ Solo Staff o Testers pueden quitar cooldowns.")
     if not miembro:
-        return await ctx.send("⚠️ Uso: `!quitarcooldown @usuario` o `!quitarcooldown @usuario sword`")
+        return await ctx.send("⚠️ Uso: `!quitarcooldown @usuario` o `!quitarcooldown @usuario sword` o `!quitarcooldown @usuario ht3`")
 
     eliminados = 0
     if modalidad:
-        modo_id, _ = detectar_modalidad(modalidad)
-        clave = f"{miembro.id}:{modo_id or modalidad.lower()}"
+        if modalidad.lower() == "ht3":
+            clave = f"{miembro.id}:ht3"
+        else:
+            modo_id, _ = detectar_modalidad(modalidad)
+            clave = f"{miembro.id}:{modo_id or modalidad.lower()}"
         if clave in db_data["cooldowns"]:
             db_data["cooldowns"].pop(clave, None)
             eliminados = 1
@@ -2978,6 +3076,7 @@ async def on_ready():
         bot.add_view(TesterQueueView())
         bot.add_view(TestChannelView())
         bot.add_view(SolicitudHT3View())
+        bot.add_view(HT3ChannelView())
         bot.views_loaded = True
 
     await bot.change_presence(
