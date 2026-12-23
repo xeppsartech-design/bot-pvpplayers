@@ -21,6 +21,11 @@ COOLDOWN_NORMAL_HORAS = 72  # 3 días tras terminar test
 COOLDOWN_AFK_HORAS = 6      # 6 horas por AFK
 SYNC_PREMIUM_HORAS = 6      # Cada cuántas horas revisa cambios de nick en Mojang
 
+# Paleta estilo PvPTiers
+COLOR_CARMESI = discord.Color.from_rgb(237, 28, 64)
+COLOR_ACTIVO = discord.Color.from_rgb(46, 204, 113)
+COLOR_BLURPLE = discord.Color.from_rgb(88, 101, 242)
+
 # Orden importante: modalidades compuestas antes que las simples
 MODOS_CONFIG = [
     ("spearmace", "Spear Mace", ["spear-mace", "spearmace", "spear"]),
@@ -227,7 +232,7 @@ async def aplicar_cooldown(guild: discord.Guild, user_id: int, gamemode_id: str,
     return fin
 
 
-async def enviar_log(guild: discord.Guild, titulo: str, descripcion: str, color=discord.Color.blurple()):
+async def enviar_log(guild: discord.Guild, titulo: str, descripcion: str, color=COLOR_BLURPLE):
     canal_logs = buscar_canal_por_nombre(guild, "logs-tests")
     if not canal_logs:
         return
@@ -498,9 +503,9 @@ async def registrar_o_actualizar_perfil(user_id: int, nick: str, region: str):
                         uuid_act = propios[0].get("mc_uuid")
                         return (
                             False,
-                            f"🔒 Ya tienes tu cuenta **💎 Premium** vinculada permanentemente como **`{nick_act}`**.\n"
-                            f"No puedes volver a registrarla — si cambias de nick en Minecraft, la web se actualizará sola.\n"
-                            f"*(Si te equivocaste al registrarte, pídele ayuda al Staff).*",
+                            f"🔒 Tu cuenta **Premium** ya está vinculada permanentemente como **`{nick_act}`**.\n"
+                            f"No puedes volver a registrarla; si cambias de nick en Minecraft, se actualizará sola en la web.\n"
+                            f"*(Si hubo un error al vincular tu cuenta, contacta al Staff).*",
                             True,
                             nick_act,
                             uuid_act,
@@ -621,18 +626,18 @@ async def registrar_o_actualizar_perfil(user_id: int, nick: str, region: str):
                 ) as resp:
                     if resp.status in (200, 201, 204):
                         if nick_viejo and nick_viejo.lower() != nick.lower():
-                            nota_web = f"\n🌐 Tu perfil en la web se actualizó de **`{nick_viejo}`** a **`{nick}`** conservando todos tus tiers."
+                            nota_web = f"\n• **Web:** perfil actualizado de `{nick_viejo}` a `{nick}`."
                         else:
-                            nota_web = "\n🌐 Tu perfil en la página web quedó sincronizado."
+                            nota_web = "\n• **Web:** perfil sincronizado."
 
         tipo_txt = (
-            "💎 **Premium detectado** *(vinculación permanente + Auto-Sync activado: si cambias de nick en Minecraft, la web se actualizará sola)*"
+            "Premium *(permanente • Auto-Sync activo)*"
             if es_premium
-            else "🎮 **No-Premium detectado** *(si cambias de nick, actualízalo aquí mismo para conservar tus tiers)*"
+            else "No-Premium *(actualizable desde registro)*"
         )
         return (
             True,
-            f"✅ ¡Perfil vinculado con éxito!\n• **Nick:** `{nick}`\n• **Región:** `{region}`\n• **Estado:** {tipo_txt}{nota_web}",
+            f"• **Username:** `{nick}`\n• **Región:** `{region}`\n• **Cuenta:** {tipo_txt}{nota_web}",
             es_premium,
             nick,
             mc_uuid,
@@ -817,61 +822,37 @@ async def guardar_tier_supabase(
 
 
 # ==========================================
-# EMBEDS
+# EMBEDS (ESTÉTICA LIMPIA ESTILO PVPTIERS)
 # ==========================================
 def embed_panel_registro(guild: discord.Guild = None) -> discord.Embed:
-    embed = discord.Embed(
-        title="⚔️ ¡Crea tu Perfil en PvP Players!",
+    return discord.Embed(
+        title="📝 Registro de Evaluación",
         description=(
-            "¿Listo para demostrar tu nivel y escalar en el ranking oficial?\n"
-            "Vincula tu cuenta en **5 segundos** para desbloquear todas las **Waitlists** y aparecer en la Tierlist."
+            "\u200b\n"
+            "Al verificar tu cuenta, quedarás habilitado para entrar a cualquier canal de waitlist.\n"
+            "Las cuentas Premium se detectan automáticamente y actualizan su nick solas en la web.\n"
+            "Si obtienes **HT3 o superior**, tu resultado se publicará en **High Results**.\n\n"
+            "• **Región:** debe ser la región del servidor en la que deseas ser testeado (`SA`, `NA`, `EU`).\n\n"
+            "• **Username:** debe ser el nick exacto de la cuenta de Minecraft con la que harás el test.\n\n"
+            "🛑 **Proporcionar información falsa resultará en un test denegado.**"
         ),
-        color=discord.Color.from_rgb(245, 176, 65),
+        color=COLOR_CARMESI,
     )
-    embed.add_field(
-        name="💎 ¿Eres Premium?",
-        value=(
-            "Te detectamos automáticamente. Vinculación **única y permanente**: "
-            "si cambias de nick en Minecraft, **tu perfil web se actualiza solo**."
-        ),
-        inline=True,
-    )
-    embed.add_field(
-        name="🎮 ¿Eres No-Premium?",
-        value=(
-            "Tus tiers quedan seguros en tu Discord. "
-            "Si cambias de nick o región, **actualízalo aquí cuando quieras**."
-        ),
-        inline=True,
-    )
-    embed.add_field(
-        name="🚀 ¿Cómo empiezo?",
-        value=(
-            "1️⃣ Pulsa **✨ Vincular Cuenta** aquí abajo.\n"
-            "2️⃣ Escribe tu **Nick exacto de Minecraft** y tu **Región** (`SA`, `NA`, `EU`...).\n"
-            "3️⃣ ¡Listo! Entra a cualquier waitlist y empieza a subir de tier."
-        ),
-        inline=False,
-    )
-
-    if guild and guild.icon:
-        embed.set_thumbnail(url=guild.icon.url)
-        embed.set_footer(
-            text="PvP Players • Vinculación rápida y segura",
-            icon_url=guild.icon.url,
-        )
-    else:
-        embed.set_footer(text="PvP Players • Vinculación rápida y segura")
-
-    return embed
 
 
 def embed_waitlist_cerrada(modo_display: str, rol_tester: discord.Role | None) -> discord.Embed:
     mencion = rol_tester.mention if rol_tester else "`Sin rol asignado`"
     return discord.Embed(
-        title=f"🔒 Waitlist Cerrada — {modo_display}",
-        description=f"La waitlist está cerrada. Espera a que un Tester la abra.\n**Testers:** {mencion}",
-        color=discord.Color.red(),
+        title=f"📝 Evaluation Waitlist — {modo_display}",
+        description=(
+            "\u200b\n"
+            "La cola de evaluación se encuentra **cerrada** en este momento.\n"
+            "Espera a que un tester disponible abra la waitlist para poder unirte.\n\n"
+            f"• **Testers:** {mencion}\n\n"
+            "• **Estado:** Cerrada\n\n"
+            "🛑 **Debes tener tu cuenta verificada en el canal de registro para participar.**"
+        ),
+        color=COLOR_CARMESI,
     )
 
 
@@ -887,13 +868,16 @@ def embed_waitlist_abierta(
         lista = "*Cola vacía — pulsa **Unirse a la Waitlist** para entrar.*"
 
     return discord.Embed(
-        title=f"🟢 Waitlist Abierta — {modo_display}",
+        title=f"📝 Evaluation Waitlist — {modo_display}",
         description=(
-            f"**Testers:** {mencion}\n"
-            f"**En cola:** `{len(cola)}`\n\n"
+            "\u200b\n"
+            "La cola de evaluación está **abierta**.\n"
+            "Al unirte, serás llamado a un canal privado 1 a 1 cuando sea tu turno.\n\n"
+            f"• **Testers:** {mencion}\n\n"
+            f"• **En cola:** `{len(cola)}`\n\n"
             f"{lista}"
         ),
-        color=discord.Color.green(),
+        color=COLOR_ACTIVO,
     )
 
 
@@ -904,8 +888,13 @@ def embed_panel_testers(modo_display: str, cola: list[int]) -> discord.Embed:
         lista = "*No hay jugadores esperando en la cola.*"
     return discord.Embed(
         title=f"⚔️ Panel de Testers — {modo_display}",
-        description=f"Pulsa **Atender** para llamar al siguiente jugador en un canal privado 1 a 1.\n\n**Cola actual ({len(cola)}):**\n{lista}",
-        color=discord.Color.blurple(),
+        description=(
+            "\u200b\n"
+            "Pulsa **Atender Siguiente** para abrir un canal privado 1 a 1 con el próximo jugador.\n\n"
+            f"• **En espera:** `{len(cola)}`\n\n"
+            f"{lista}"
+        ),
+        color=COLOR_BLURPLE,
     )
 
 
@@ -993,9 +982,9 @@ def jugador_tiene_test_activo(guild: discord.Guild, user_id: int) -> discord.Tex
 # ==========================================
 # MODALES (REGISTRO Y ENTREGAR TIER)
 # ==========================================
-class RegistroModal(discord.ui.Modal, title="Vincular Cuenta de Minecraft"):
+class RegistroModal(discord.ui.Modal, title="Verificar Cuenta de Minecraft"):
     nick_input = discord.ui.TextInput(
-        label="Nick exacto de Minecraft",
+        label="Username de Minecraft",
         placeholder="Ej: Notch (sin espacios)",
         min_length=2,
         max_length=20,
@@ -1015,7 +1004,7 @@ class RegistroModal(discord.ui.Modal, title="Vincular Cuenta de Minecraft"):
 
         if " " in nick:
             return await interaction.response.send_message(
-                "❌ El nick de Minecraft no puede llevar espacios.", ephemeral=True
+                "❌ El username de Minecraft no puede llevar espacios.", ephemeral=True
             )
 
         await interaction.response.defer(ephemeral=True)
@@ -1026,9 +1015,9 @@ class RegistroModal(discord.ui.Modal, title="Vincular Cuenta de Minecraft"):
         if ok:
             avatar_ref = mc_uuid if (es_premium and mc_uuid) else nick_final
             embed = discord.Embed(
-                title="✨ Perfil Vinculado",
-                description=mensaje,
-                color=discord.Color.teal() if es_premium else discord.Color.green(),
+                title="Cuenta Verificada",
+                description=f"\u200b\n{mensaje}",
+                color=COLOR_ACTIVO,
             )
             embed.set_thumbnail(url=f"https://mc-heads.net/avatar/{quote(avatar_ref, safe='')}/128")
             await interaction.followup.send(embed=embed, ephemeral=True)
@@ -1085,7 +1074,7 @@ class EntregarTierModal(discord.ui.Modal, title="Entregar Tier"):
             ch_reg = buscar_canal_por_nombre(guild, "registro")
             mencion_reg = ch_reg.mention if ch_reg else "`#registro`"
             return await interaction.followup.send(
-                f"⚠️ <@{self.user_id}> no tiene su Nick y Región registrados. Pídele que se registre primero en {mencion_reg}.",
+                f"⚠️ <@{self.user_id}> no tiene su cuenta verificada. Pídele que se registre primero en {mencion_reg}.",
                 ephemeral=True,
             )
 
@@ -1124,7 +1113,7 @@ class EntregarTierModal(discord.ui.Modal, title="Entregar Tier"):
         if not canal_res:
             msg_discord = "⚠️ No encontré un canal con `results` o `high-results` en el nombre."
         else:
-            color_embed = discord.Color.gold() if es_high else discord.Color.from_rgb(88, 101, 242)
+            color_embed = discord.Color.gold() if es_high else COLOR_BLURPLE
             avatar_ref = mc_uuid if (is_premium and mc_uuid) else nick
             embed_res = discord.Embed(
                 title=f"{nick}'s Test Results 🏆",
@@ -1177,13 +1166,13 @@ class EntregarTierModal(discord.ui.Modal, title="Entregar Tier"):
             guild,
             f"🏆 Test Finalizado — {nombre_modo}",
             (
-                f"**Jugador:** <@{self.user_id}> (`{nick}` | `{region}` | {'💎 Premium' if is_premium else '🎮 No-Premium'})\n"
+                f"**Jugador:** <@{self.user_id}> (`{nick}` | `{region}` | {'Premium' if is_premium else 'No-Premium'})\n"
                 f"**Tester:** <@{self.tester_id}>\n"
                 f"**Previous Rank:** {prev_rank_legible}\n"
                 f"**Rank Earned:** **{rank_earned_legible}** (`{tier_nuevo}`)\n"
                 f"**Web:** {'Actualizada' if web_ok else 'Con advertencia'}"
             ),
-            color=discord.Color.green(),
+            color=COLOR_ACTIVO,
         )
 
         resumen = "\n".join(x for x in (msg_discord, msg_web, msg_rol) if x)
@@ -1203,15 +1192,15 @@ class EntregarTierModal(discord.ui.Modal, title="Entregar Tier"):
 
 
 # ==========================================
-# VISTAS PERSISTENTES (BOTONES)
+# VISTAS PERSISTENTES (BOTONES LIMPIOS)
 # ==========================================
 class RegistroView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
 
     @discord.ui.button(
-        label="✨ Vincular Cuenta",
-        style=discord.ButtonStyle.success,
+        label="Verificar Cuenta",
+        style=discord.ButtonStyle.primary,
         custom_id="reg_abrir_modal",
     )
     async def abrir_registro(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -1220,16 +1209,16 @@ class RegistroView(discord.ui.View):
         )
         if perfil and perfil.get("is_premium"):
             return await interaction.response.send_message(
-                f"🔒 Ya tienes tu cuenta **💎 Premium** vinculada permanentemente como **`{perfil['username']}`** (`{perfil['region']}`).\n"
-                f"No necesitas volver a registrarte: si cambias de nick en Minecraft, la web se actualizará sola.\n"
+                f"🔒 Tu cuenta **Premium** ya está vinculada permanentemente como **`{perfil['username']}`** (`{perfil['region']}`).\n"
+                f"No necesitas volver a registrarte: si cambias de nick en Minecraft, se actualizará solo en la web.\n"
                 f"*(Si hubo un error al vincular tu cuenta, contacta al Staff).*",
                 ephemeral=True,
             )
         await interaction.response.send_modal(RegistroModal())
 
     @discord.ui.button(
-        label="🪪 Ver mi Perfil",
-        style=discord.ButtonStyle.secondary,
+        label="Ver Perfil",
+        style=discord.ButtonStyle.primary,
         custom_id="reg_ver_perfil",
     )
     async def ver_perfil(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -1237,19 +1226,24 @@ class RegistroView(discord.ui.View):
         perfil = await obtener_registro_supabase(interaction.user.id, refrescar_mojang=True)
         if not perfil:
             return await interaction.followup.send(
-                "ℹ️ Todavía no has vinculado tu cuenta. Pulsa **✨ Vincular Cuenta** para empezar.",
+                "ℹ️ Todavía no has verificado tu cuenta. Pulsa **Verificar Cuenta** para empezar.",
                 ephemeral=True,
             )
         nick = perfil["username"]
         region = perfil["region"]
         es_prem = bool(perfil.get("is_premium"))
-        tipo = "💎 Premium (Permanente • Auto-Sync activo)" if es_prem else "🎮 No-Premium"
+        tipo = "Premium *(permanente • Auto-Sync activo)*" if es_prem else "No-Premium"
         avatar_ref = perfil["mc_uuid"] if (es_prem and perfil.get("mc_uuid")) else nick
 
         embed = discord.Embed(
-            title="🪪 Tu Perfil en PvP Players",
-            description=f"**Nick de Minecraft:** `{nick}`\n**Región:** `{region}`\n**Cuenta:** {tipo}",
-            color=discord.Color.teal() if es_prem else discord.Color.blurple(),
+            title="Perfil de Evaluación",
+            description=(
+                "\u200b\n"
+                f"• **Username:** `{nick}`\n"
+                f"• **Región:** `{region}`\n"
+                f"• **Cuenta:** {tipo}"
+            ),
+            color=COLOR_BLURPLE,
         )
         embed.set_thumbnail(url=f"https://mc-heads.net/avatar/{quote(avatar_ref, safe='')}/128")
         await interaction.followup.send(embed=embed, ephemeral=True)
@@ -1258,6 +1252,87 @@ class RegistroView(discord.ui.View):
 class WaitlistView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
+
+    @discord.ui.button(label="Unirse a la Waitlist", style=discord.ButtonStyle.primary, custom_id="wl_unirse")
+    async def unirse(self, interaction: discord.Interaction, button: discord.ui.Button):
+        canal = interaction.channel
+        guild = interaction.guild
+        user = interaction.user
+
+        estado = waitlists_abiertas.get(canal.id)
+        if estado is None:
+            return await interaction.response.send_message(
+                "🔒 La waitlist está cerrada en este momento.", ephemeral=True
+            )
+
+        modo_id, modo_display = detectar_modalidad(canal.name)
+        if user.id in estado["queue"]:
+            pos = estado["queue"].index(user.id) + 1
+            return await interaction.response.send_message(
+                f"ℹ️ Ya estás en la cola (posición **#{pos}**).", ephemeral=True
+            )
+
+        canal_activo = jugador_tiene_test_activo(guild, user.id)
+        if canal_activo:
+            return await interaction.response.send_message(
+                f"⚠️ Ya tienes un test activo en {canal_activo.mention}.", ephemeral=True
+            )
+
+        if modo_id:
+            fin_cd = obtener_cooldown(user.id, modo_id)
+            if fin_cd:
+                ts = int(fin_cd.timestamp())
+                return await interaction.response.send_message(
+                    f"⏳ Estás en cooldown para **{modo_display}**. Podrás volver a entrar <t:{ts}:R> (<t:{ts}:f>).",
+                    ephemeral=True,
+                )
+
+        # Verificar registro (y refrescar nick en vivo si es Premium)
+        await interaction.response.defer(ephemeral=True)
+        perfil = await obtener_registro_supabase(user.id, refrescar_mojang=True)
+        if not perfil:
+            ch_reg = buscar_canal_por_nombre(guild, "registro")
+            mencion_reg = ch_reg.mention if ch_reg else "`#registro`"
+            return await interaction.followup.send(
+                f"⚠️ Primero verifica tu cuenta en {mencion_reg} para poder entrar a una waitlist.",
+                ephemeral=True,
+            )
+
+        estado_actual = waitlists_abiertas.get(canal.id)
+        if estado_actual is None:
+            return await interaction.followup.send(
+                "🔒 La waitlist se acaba de cerrar.", ephemeral=True
+            )
+        if user.id in estado_actual["queue"]:
+            pos = estado_actual["queue"].index(user.id) + 1
+            return await interaction.followup.send(
+                f"ℹ️ Ya estás en la cola (posición **#{pos}**).", ephemeral=True
+            )
+
+        estado_actual["queue"].append(user.id)
+        pos = len(estado_actual["queue"])
+        await interaction.followup.send(
+            f"✅ Entraste a la waitlist de **{modo_display}** como **`{perfil['username']}`** (`{perfil['region']}`) — posición **#{pos}**.",
+            ephemeral=True,
+        )
+        await actualizar_paneles_cola(guild, canal)
+
+    @discord.ui.button(label="Salir", style=discord.ButtonStyle.danger, custom_id="wl_salir")
+    async def salir(self, interaction: discord.Interaction, button: discord.ui.Button):
+        canal = interaction.channel
+        guild = interaction.guild
+        estado = waitlists_abiertas.get(canal.id)
+
+        if not estado or interaction.user.id not in estado["queue"]:
+            return await interaction.response.send_message(
+                "ℹ️ No estás en esta waitlist.", ephemeral=True
+            )
+
+        estado["queue"].remove(interaction.user.id)
+        await interaction.response.send_message(
+            "Saliste de la waitlist.", ephemeral=True
+        )
+        await actualizar_paneles_cola(guild, canal)
 
     @discord.ui.button(label="Abrir Queue", style=discord.ButtonStyle.secondary, custom_id="wl_abrir")
     async def abrir_queue(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -1360,95 +1435,14 @@ class WaitlistView(discord.ui.View):
                     pass
 
         await actualizar_paneles_cola(guild, canal)
-        await interaction.followup.send("🔒 Queue cerrada correctamente.", ephemeral=True)
-
-    @discord.ui.button(label="Unirse a la Waitlist", style=discord.ButtonStyle.success, custom_id="wl_unirse")
-    async def unirse(self, interaction: discord.Interaction, button: discord.ui.Button):
-        canal = interaction.channel
-        guild = interaction.guild
-        user = interaction.user
-
-        estado = waitlists_abiertas.get(canal.id)
-        if estado is None:
-            return await interaction.response.send_message(
-                "🔒 La waitlist está cerrada en este momento.", ephemeral=True
-            )
-
-        modo_id, modo_display = detectar_modalidad(canal.name)
-        if user.id in estado["queue"]:
-            pos = estado["queue"].index(user.id) + 1
-            return await interaction.response.send_message(
-                f"ℹ️ Ya estás en la cola (posición **#{pos}**).", ephemeral=True
-            )
-
-        canal_activo = jugador_tiene_test_activo(guild, user.id)
-        if canal_activo:
-            return await interaction.response.send_message(
-                f"⚠️ Ya tienes un test activo en {canal_activo.mention}.", ephemeral=True
-            )
-
-        if modo_id:
-            fin_cd = obtener_cooldown(user.id, modo_id)
-            if fin_cd:
-                ts = int(fin_cd.timestamp())
-                return await interaction.response.send_message(
-                    f"⏳ Estás en cooldown para **{modo_display}**. Podrás volver a entrar <t:{ts}:R> (<t:{ts}:f>).",
-                    ephemeral=True,
-                )
-
-        # Verificar registro (y refrescar nick en vivo si es Premium)
-        await interaction.response.defer(ephemeral=True)
-        perfil = await obtener_registro_supabase(user.id, refrescar_mojang=True)
-        if not perfil:
-            ch_reg = buscar_canal_por_nombre(guild, "registro")
-            mencion_reg = ch_reg.mention if ch_reg else "`#registro`"
-            return await interaction.followup.send(
-                f"⚠️ Primero vincula tu **Nick de Minecraft** y **Región** en {mencion_reg} para poder unirte.",
-                ephemeral=True,
-            )
-
-        estado_actual = waitlists_abiertas.get(canal.id)
-        if estado_actual is None:
-            return await interaction.followup.send(
-                "🔒 La waitlist se acaba de cerrar.", ephemeral=True
-            )
-        if user.id in estado_actual["queue"]:
-            pos = estado_actual["queue"].index(user.id) + 1
-            return await interaction.followup.send(
-                f"ℹ️ Ya estás en la cola (posición **#{pos}**).", ephemeral=True
-            )
-
-        estado_actual["queue"].append(user.id)
-        pos = len(estado_actual["queue"])
-        await interaction.followup.send(
-            f"✅ Te uniste a la waitlist de **{modo_display}** como **`{perfil['username']}`** (`{perfil['region']}`) — posición **#{pos}**.",
-            ephemeral=True,
-        )
-        await actualizar_paneles_cola(guild, canal)
-
-    @discord.ui.button(label="Salir", style=discord.ButtonStyle.danger, custom_id="wl_salir")
-    async def salir(self, interaction: discord.Interaction, button: discord.ui.Button):
-        canal = interaction.channel
-        guild = interaction.guild
-        estado = waitlists_abiertas.get(canal.id)
-
-        if not estado or interaction.user.id not in estado["queue"]:
-            return await interaction.response.send_message(
-                "ℹ️ No estás en esta waitlist.", ephemeral=True
-            )
-
-        estado["queue"].remove(interaction.user.id)
-        await interaction.response.send_message(
-            "👋 Saliste de la waitlist.", ephemeral=True
-        )
-        await actualizar_paneles_cola(guild, canal)
+        await interaction.followup.send("Queue cerrada correctamente.", ephemeral=True)
 
 
 class TesterQueueView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
 
-    @discord.ui.button(label="Atender", style=discord.ButtonStyle.success, emoji="⚔️", custom_id="tester_atender")
+    @discord.ui.button(label="Atender Siguiente", style=discord.ButtonStyle.primary, custom_id="tester_atender")
     async def atender(self, interaction: discord.Interaction, button: discord.ui.Button):
         guild = interaction.guild
         tester = interaction.user
@@ -1557,21 +1551,22 @@ class TesterQueueView(discord.ui.View):
             "region": region,
         }
 
-        badge = "💎 Premium" if es_prem else "🎮 No-Premium"
+        badge = "Premium" if es_prem else "No-Premium"
         datos_txt = (
-            f"**Nick de Minecraft:** `{nick}` ({badge})\n**Región:** `{region}`"
+            f"• **Username:** `{nick}` ({badge})\n• **Región:** `{region}`"
             if nick
-            else "⚠️ *Sin registro detectado (pide al jugador registrarse en `#registro`).*"
+            else "⚠️ *Sin registro detectado (pide al jugador verificar su cuenta en `#registro`).*"
         )
         embed_inicio = discord.Embed(
-            title=f"⚔️ Test de {modo_display}",
+            title=f"⚔️ Evaluación — {modo_display}",
             description=(
-                f"**Jugador:** {jugador.mention}\n"
-                f"**Tester:** {tester.mention}\n"
+                "\u200b\n"
+                f"• **Jugador:** {jugador.mention}\n"
+                f"• **Tester:** {tester.mention}\n"
                 f"{datos_txt}\n\n"
-                f"Cuando termine el combate, el tester usará **🏆 Entregar Tier**."
+                "Cuando finalice el combate, el tester usará **Entregar Tier**."
             ),
-            color=discord.Color.blurple(),
+            color=COLOR_BLURPLE,
         )
         if avatar_ref:
             embed_inicio.set_thumbnail(
@@ -1596,7 +1591,7 @@ class TestChannelView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
 
-    @discord.ui.button(label="🏆 Entregar Tier", style=discord.ButtonStyle.success, custom_id="test_entregar")
+    @discord.ui.button(label="Entregar Tier", style=discord.ButtonStyle.success, custom_id="test_entregar")
     async def entregar_tier(self, interaction: discord.Interaction, button: discord.ui.Button):
         info = obtener_datos_test(interaction.channel)
         if not info:
@@ -1619,7 +1614,7 @@ class TestChannelView(discord.ui.View):
             )
         )
 
-    @discord.ui.button(label="⏰ AFK (6h)", style=discord.ButtonStyle.secondary, custom_id="test_afk")
+    @discord.ui.button(label="AFK (6h)", style=discord.ButtonStyle.secondary, custom_id="test_afk")
     async def marcar_afk(self, interaction: discord.Interaction, button: discord.ui.Button):
         info = obtener_datos_test(interaction.channel)
         if not info:
@@ -1642,7 +1637,7 @@ class TestChannelView(discord.ui.View):
             color=discord.Color.orange(),
         )
         tests_activos.pop(interaction.channel.id, None)
-        await interaction.followup.send("⏰ Cooldown de 6h aplicado. Cerrando canal...", ephemeral=True)
+        await interaction.followup.send("Cooldown de 6h aplicado. Cerrando canal...", ephemeral=True)
         try:
             await interaction.channel.send(
                 f"⏰ <@{info['user_id']}> marcado como **AFK** (cooldown de 6h). Cerrando canal en 5 segundos..."
@@ -1652,7 +1647,7 @@ class TestChannelView(discord.ui.View):
         except Exception:
             pass
 
-    @discord.ui.button(label="❌ Cancelar Test", style=discord.ButtonStyle.danger, custom_id="test_cancelar")
+    @discord.ui.button(label="Cancelar Test", style=discord.ButtonStyle.danger, custom_id="test_cancelar")
     async def cancelar_test(self, interaction: discord.Interaction, button: discord.ui.Button):
         info = obtener_datos_test(interaction.channel)
         if not info:
@@ -1671,10 +1666,10 @@ class TestChannelView(discord.ui.View):
             guild,
             f"❌ Test Cancelado — {nombre_modo}",
             f"**Jugador:** <@{info['user_id']}>\n**Tester:** <@{info['tester_id']}>\n**Cooldown:** Ninguno",
-            color=discord.Color.red(),
+            color=COLOR_CARMESI,
         )
         tests_activos.pop(interaction.channel.id, None)
-        await interaction.followup.send("❌ Test cancelado sin cooldown. Cerrando canal...", ephemeral=True)
+        await interaction.followup.send("Test cancelado sin cooldown. Cerrando canal...", ephemeral=True)
         try:
             await interaction.channel.send(
                 "❌ Test cancelado (sin cooldown). Cerrando canal en 5 segundos..."
@@ -1767,7 +1762,7 @@ async def nopremium(ctx: commands.Context, miembro: discord.Member = None):
                     json={"mc_uuid": None, "is_premium": False},
                 )
         await ctx.send(
-            f"✅ {miembro.mention} pasó a modo **🎮 No-Premium** (UUID de Mojang desvinculado)."
+            f"✅ {miembro.mention} pasó a modo **No-Premium** (UUID de Mojang desvinculado)."
         )
     except Exception as e:
         await ctx.send(f"⚠️ Error actualizando en Supabase: `{e}`")
@@ -1797,7 +1792,7 @@ async def resetregistro(ctx: commands.Context, miembro: discord.Member = None):
                 json={"mc_uuid": None, "is_premium": False},
             )
         await ctx.send(
-            f"🔓 Registro de {miembro.mention} reiniciado. Ya puede volver a vincular su cuenta en `#registro`."
+            f"🔓 Registro de {miembro.mention} reiniciado. Ya puede volver a verificar su cuenta en `#registro`."
         )
     except Exception as e:
         await ctx.send(f"⚠️ Error reiniciando registro en Supabase: `{e}`")
@@ -1833,7 +1828,7 @@ async def instalarwaitlists(ctx: commands.Context):
     embed = discord.Embed(
         title="✅ Waitlists Instaladas",
         description="\n".join(instalados),
-        color=discord.Color.green(),
+        color=COLOR_ACTIVO,
     )
     await ctx.send(embed=embed)
 
