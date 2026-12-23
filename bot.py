@@ -21,9 +21,9 @@ SUPABASE_KEY = os.getenv("SUPABASE_KEY", "").strip()
 
 BOT_STATUS_TEXT = "PvP Players Tierlist"  # Texto del estado "Viendo ..."
 LIMITE_COLA_DEFAULT = 20                  # Tope de jugadores por waitlist
-COOLDOWN_NORMAL_HORAS = 72                # 3 días tras terminar test
+COOLDOWN_NORMAL_HORAS = 72                # 3 días tras terminar test normal
 COOLDOWN_AFK_HORAS = 6                    # 6 horas por AFK
-COOLDOWN_HT3_HORAS = 168                  # 7 días (1 semana) tras test HT3+
+COOLDOWN_HT3_HORAS = 168                  # 7 días (1 semana) global para HT3+
 SYNC_PREMIUM_HORAS = 6                    # Cada cuántas horas revisa cambios de nick en Mojang
 
 # Paleta estilo PvPTiers
@@ -82,6 +82,7 @@ db_data = {
 waitlists_abiertas = {}   # {waitlist_channel_id: {"queue": [user_id, ...], "tester_channel_id": int, "ping_msg_id": int | None}}
 tester_a_waitlist = {}    # {tester_channel_id: waitlist_channel_id}
 tests_activos = {}        # {test_channel_id: {"user_id": int, "tester_id": int, "mode": str, "nick": str, "region": str}}
+ht3_creando: set[int] = set()
 db_lock = asyncio.Lock()
 
 
@@ -533,6 +534,18 @@ async def aplicar_cooldown(guild: discord.Guild, user_id: int, gamemode_id: str,
     db_data["cooldowns"][f"{user_id}:{gamemode_id}"] = fin.isoformat()
     await guardar_db(guild)
     return fin
+
+
+def usuario_tiene_ht3_abierto(guild: discord.Guild | None, user_id: int) -> discord.TextChannel | None:
+    """Comprueba si el jugador ya tiene una sala ht3-... abierta en el servidor."""
+    if not guild:
+        return None
+    for ch in guild.text_channels:
+        if ch.name.startswith("ht3-"):
+            t = parsear_topic(ch.topic)
+            if t.get("uid") == str(user_id):
+                return ch
+    return None
 
 
 async def enviar_log(guild: discord.Guild, titulo: str, descripcion: str, color=COLOR_BLURPLE):
@@ -1291,7 +1304,8 @@ def embed_panel_ht3() -> discord.Embed:
             "(`MT3`, `HT3`, `LT2`, `MT2`, `HT2`, `LT1`, `MT1` o `HT1`) en alguna modalidad.\n\n"
             "• **Requisitos:** tener al menos un rol **MT3+** y cuenta verificada en `#registro`.\n"
             "• **Proceso:** pulsa el botón y selecciona en el menú la modalidad donde tienes **MT3+** para abrir tu sala privada.\n"
-            "• **Cooldown:** tras finalizar un test HT3+, deberás esperar **1 semana** para volver a solicitar otro.\n"
+            "⚠️ **ADVERTENCIA (1 SOLA MODALIDAD):** solo puedes escoger un **High Test HT3+** de **una sola modalidad**. "
+            "Una vez que se cree tu sala, se activará un **cooldown de 1 semana** y **NO podrás solicitar test HT3+ de ninguna otra modalidad** hasta cumplirlo.\n"
             "• **Publicación:** los resultados HT3+ se gestionan por administración y se reflejan en la web."
         ),
         color=discord.Color.gold(),
@@ -1756,7 +1770,7 @@ class HT3ChannelView(discord.ui.View):
             color=discord.Color.gold(),
         )
         await interaction.followup.send(
-            f"✅ Cooldown de **7 días** aplicado a <@{user_id}> para solicitudes HT3+. Cerrando canal...",
+            f"✅ Cooldown de **7 días** confirmado para <@{user_id}>. Cerrando canal...",
             ephemeral=True,
         )
         try:
@@ -1777,6 +1791,7 @@ class HT3ChannelView(discord.ui.View):
     async def cancelar(self, interaction: discord.Interaction, button: discord.ui.Button):
         topic = parsear_topic(interaction.channel.topic)
         slug_modo = topic.get("mode", "ht3")
+        user_id = int(topic["uid"]) if topic.get("uid", "").isdigit() else None
         roles_tester = obtener_roles_tester_modalidad(interaction.guild, slug_modo)
         es_tester_modo = any(r in interaction.user.roles for r in roles_tester)
         if not es_staff(interaction.user) and not es_tester_modo:
@@ -1786,9 +1801,11 @@ class HT3ChannelView(discord.ui.View):
             )
 
         await interaction.response.defer(ephemeral=True)
-        await interaction.followup.send("Cancelando solicitud HT3+ sin cooldown...", ephemeral=True)
+        if user_id and db_data["cooldowns"].pop(f"{user_id}:ht3", None) is not None:
+            await guardar_db(interaction.guild)
+        await interaction.followup.send("Cancelando solicitud HT3+ y liberando cooldown...", ephemeral=True)
         try:
-            await interaction.channel.send("❌ Solicitud HT3+ cancelada (sin cooldown). Cerrando en 5 segundos...")
+            await interaction.channel.send("❌ Solicitud HT3+ cancelada (cooldown liberado). Cerrando en 5 segundos...")
             await asyncio.sleep(5)
             await interaction.channel.delete(reason="Solicitud HT3+ cancelada")
         except Exception:
@@ -1823,7 +1840,34 @@ class SeleccionModalidadHT3Select(discord.ui.Select):
         if not guild:
             return await interaction.response.send_message("❌ Error de servidor.", ephemeral=True)
 
-        miembro = guild.get_member(interaction.user.id)
+        user_id = interaction.user.id
+
+        # 1. Bloquear si ya está creando una sala o tiene cooldown/sala abierta
+        if user_id in ht3_creando:
+            return await interaction.response.edit_message(
+                content="⏳ Ya se está creando tu sala HT3+. Espera un momento.",
+                view=None,
+            )
+
+        fin_cd = obtener_cooldown(user_id, "ht3")
+        if fin_cd:
+            ts = int(fin_cd.timestamp())
+            return await interaction.response.edit_message(
+                content=(
+                    f"⏳ Ya solicitaste un High Test **HT3+** recientemente.\n"
+                    f"Solo puedes elegir **una sola modalidad** por semana; podrás volver a solicitar otro <t:{ts}:R> (<t:{ts}:f>)."
+                ),
+                view=None,
+            )
+
+        canal_abierto = usuario_tiene_ht3_abierto(guild, user_id)
+        if canal_abierto:
+            return await interaction.response.edit_message(
+                content=f"⚠️ Ya tienes una sala **HT3+** abierta en {canal_abierto.mention}.",
+                view=None,
+            )
+
+        miembro = guild.get_member(user_id)
         opciones_actuales = obtener_modalidades_ht3_plus(guild, miembro or interaction.user)
         validos_ids = {gm_id for gm_id, _, _ in opciones_actuales}
 
@@ -1834,98 +1878,115 @@ class SeleccionModalidadHT3Select(discord.ui.Select):
                 view=None,
             )
 
-        # Cierra el menú desplegable de inmediato para que no pueda repetirse
-        await interaction.response.edit_message(
-            content="⏳ Creando tu sala privada para la evaluación...",
-            view=None,
-        )
-
-        gm_display, rol_nombre = dict(
-            (gm_id, (gm_disp, r_nom)) for gm_id, gm_disp, r_nom in opciones_actuales
-        )[elegido_id]
-        slug_modo = elegido_id if elegido_id in MODOS_SUPABASE else "ht3"
-
-        perfil = await obtener_registro_supabase(interaction.user.id, refrescar_mojang=True)
-        nick = perfil["username"] if perfil else interaction.user.display_name
-        region = perfil["region"] if perfil else "N/A"
-
-        roles_tester_modo = obtener_roles_tester_modalidad(guild, slug_modo)
-        roles_admins = [
-            r for r in guild.roles
-            if r.permissions.administrator or r.permissions.manage_guild
-        ]
-        overwrites = {
-            guild.default_role: discord.PermissionOverwrite(view_channel=False),
-            guild.me: discord.PermissionOverwrite(
-                view_channel=True,
-                send_messages=True,
-                manage_channels=True,
-                embed_links=True,
-                read_message_history=True,
-            ),
-            interaction.user: discord.PermissionOverwrite(
-                view_channel=True, send_messages=True, read_message_history=True
-            ),
-        }
-        for rol in roles_admins[:5]:
-            overwrites[rol] = discord.PermissionOverwrite(
-                view_channel=True, send_messages=True, read_message_history=True
-            )
-        for rol in roles_tester_modo:
-            overwrites[rol] = discord.PermissionOverwrite(
-                view_channel=True, send_messages=True, read_message_history=True
-            )
-
-        categoria = guild.get_channel(self.categoria_id) if self.categoria_id else interaction.channel.category
-        nombre_limpio = "".join(c for c in interaction.user.name.lower() if c.isalnum())[:12] or "player"
-
+        ht3_creando.add(user_id)
         try:
-            canal_ht3 = await guild.create_text_channel(
-                name=f"ht3-{slug_modo}-{nombre_limpio}",
-                category=categoria,
-                overwrites=overwrites,
-                topic=construir_topic({"uid": interaction.user.id, "mode": slug_modo}),
-                reason=f"Solicitud HT3+ ({gm_display}) de {interaction.user}",
-            )
-        except discord.Forbidden:
-            return await interaction.edit_original_response(
-                content="❌ No tengo permiso de **Gestionar canales** para crear la sala HT3+."
+            # Cierra el menú desplegable inmediatamente para que no pueda repetir
+            await interaction.response.edit_message(
+                content="⏳ Creando tu sala privada para la evaluación...",
+                view=None,
             )
 
-        menciones_testers = " ".join(r.mention for r in roles_tester_modo)
-        testers_txt = (
-            ", ".join(f"`{r.name}`" for r in roles_tester_modo)
-            if roles_tester_modo
-            else "`Sin rol detectado`"
-        )
-        embed_ticket = discord.Embed(
-            title=f"👑 Solicitud HT3+ — {gm_display}",
-            description=(
-                "\u200b\n"
-                f"• **Jugador:** {interaction.user.mention}\n"
-                f"• **Nick / Región:** `{nick}` (`{region}`)\n"
-                f"• **Modalidad elegida:** **{gm_display}**\n"
-                f"• **Rol MT3+:** `{rol_nombre}`\n"
-                f"• **Testers habilitados:** {testers_txt}"
-            ),
-            color=discord.Color.gold(),
-        )
-        contenido_ping = f"{interaction.user.mention} {menciones_testers}".strip()
-        await canal_ht3.send(
-            content=contenido_ping,
-            embed=embed_ticket,
-            view=HT3ChannelView(),
-            allowed_mentions=discord.AllowedMentions(users=True, roles=True),
-        )
-        await enviar_log(
-            guild,
-            "👑 Nueva Solicitud HT3+",
-            f"**Jugador:** {interaction.user.mention} (`{nick}`)\n**Modalidad:** {gm_display} (`{rol_nombre}`)\n**Sala:** {canal_ht3.mention}",
-            color=discord.Color.gold(),
-        )
-        await interaction.edit_original_response(
-            content=f"✅ Solicitud enviada para **{gm_display}**. Se abrió tu sala en {canal_ht3.mention}."
-        )
+            gm_display, rol_nombre = dict(
+                (gm_id, (gm_disp, r_nom)) for gm_id, gm_disp, r_nom in opciones_actuales
+            )[elegido_id]
+            slug_modo = elegido_id if elegido_id in MODOS_SUPABASE else "ht3"
+
+            perfil = await obtener_registro_supabase(user_id, refrescar_mojang=True)
+            nick = perfil["username"] if perfil else interaction.user.display_name
+            region = perfil["region"] if perfil else "N/A"
+
+            roles_tester_modo = obtener_roles_tester_modalidad(guild, slug_modo)
+            roles_admins = [
+                r for r in guild.roles
+                if r.permissions.administrator or r.permissions.manage_guild
+            ]
+            overwrites = {
+                guild.default_role: discord.PermissionOverwrite(view_channel=False),
+                guild.me: discord.PermissionOverwrite(
+                    view_channel=True,
+                    send_messages=True,
+                    manage_channels=True,
+                    embed_links=True,
+                    read_message_history=True,
+                ),
+                interaction.user: discord.PermissionOverwrite(
+                    view_channel=True, send_messages=True, read_message_history=True
+                ),
+            }
+            for rol in roles_admins[:5]:
+                overwrites[rol] = discord.PermissionOverwrite(
+                    view_channel=True, send_messages=True, read_message_history=True
+                )
+            for rol in roles_tester_modo:
+                overwrites[rol] = discord.PermissionOverwrite(
+                    view_channel=True, send_messages=True, read_message_history=True
+                )
+
+            categoria = guild.get_channel(self.categoria_id) if self.categoria_id else interaction.channel.category
+            nombre_limpio = "".join(c for c in interaction.user.name.lower() if c.isalnum())[:12] or "player"
+
+            try:
+                canal_ht3 = await guild.create_text_channel(
+                    name=f"ht3-{slug_modo}-{nombre_limpio}",
+                    category=categoria,
+                    overwrites=overwrites,
+                    topic=construir_topic({"uid": user_id, "mode": slug_modo}),
+                    reason=f"Solicitud HT3+ ({gm_display}) de {interaction.user}",
+                )
+            except discord.Forbidden:
+                return await interaction.edit_original_response(
+                    content="❌ No tengo permiso de **Gestionar canales** para crear la sala HT3+."
+                )
+
+            # Activa de inmediato el cooldown global de 1 semana para bloquear cualquier otra modalidad
+            fin_cd_nuevo = await aplicar_cooldown(guild, user_id, "ht3", COOLDOWN_HT3_HORAS)
+            ts_nuevo = int(fin_cd_nuevo.timestamp())
+
+            menciones_testers = " ".join(r.mention for r in roles_tester_modo)
+            testers_txt = (
+                ", ".join(f"`{r.name}`" for r in roles_tester_modo)
+                if roles_tester_modo
+                else "`Sin rol detectado`"
+            )
+            embed_ticket = discord.Embed(
+                title=f"👑 Solicitud HT3+ — {gm_display}",
+                description=(
+                    "\u200b\n"
+                    f"• **Jugador:** {interaction.user.mention}\n"
+                    f"• **Nick / Región:** `{nick}` (`{region}`)\n"
+                    f"• **Modalidad elegida:** **{gm_display}**\n"
+                    f"• **Rol MT3+:** `{rol_nombre}`\n"
+                    f"• **Testers habilitados:** {testers_txt}\n"
+                    f"• **Cooldown HT3+ (1 semana):** activo hasta <t:{ts_nuevo}:f>"
+                ),
+                color=discord.Color.gold(),
+            )
+            contenido_ping = f"{interaction.user.mention} {menciones_testers}".strip()
+            await canal_ht3.send(
+                content=contenido_ping,
+                embed=embed_ticket,
+                view=HT3ChannelView(),
+                allowed_mentions=discord.AllowedMentions(users=True, roles=True),
+            )
+            await enviar_log(
+                guild,
+                "👑 Nueva Solicitud HT3+",
+                (
+                    f"**Jugador:** {interaction.user.mention} (`{nick}`)\n"
+                    f"**Modalidad:** {gm_display} (`{rol_nombre}`)\n"
+                    f"**Sala:** {canal_ht3.mention}\n"
+                    f"**Cooldown HT3+:** termina <t:{ts_nuevo}:R>"
+                ),
+                color=discord.Color.gold(),
+            )
+            await interaction.edit_original_response(
+                content=(
+                    f"✅ Solicitud enviada para **{gm_display}**. Se abrió tu sala en {canal_ht3.mention}.\n"
+                    f"⚠️ Se activó tu **cooldown de 1 semana** (<t:{ts_nuevo}:R>): no podrás solicitar otro test HT3+ de ninguna otra modalidad hasta entonces."
+                )
+            )
+        finally:
+            ht3_creando.discard(user_id)
 
 
 class SeleccionModalidadHT3View(discord.ui.View):
@@ -1944,17 +2005,32 @@ class SolicitudHT3View(discord.ui.View):
         custom_id="ht3_solicitar",
     )
     async def solicitar(self, interaction: discord.Interaction, button: discord.ui.Button):
-        fin_cd = obtener_cooldown(interaction.user.id, "ht3")
-        if fin_cd:
-            ts = int(fin_cd.timestamp())
+        user_id = interaction.user.id
+        guild = interaction.guild
+
+        if user_id in ht3_creando:
             return await interaction.response.send_message(
-                f"⏳ Ya realizaste un test **HT3+** recientemente.\n"
-                f"Podrás volver a solicitar otro <t:{ts}:R> (<t:{ts}:f>).",
+                "⏳ Ya se está procesando tu solicitud HT3+.",
                 ephemeral=True,
             )
 
-        guild = interaction.guild
-        miembro = guild.get_member(interaction.user.id) if guild else None
+        fin_cd = obtener_cooldown(user_id, "ht3")
+        if fin_cd:
+            ts = int(fin_cd.timestamp())
+            return await interaction.response.send_message(
+                f"⏳ Ya solicitaste un High Test **HT3+** recientemente.\n"
+                f"Solo puedes hacer el test de **una sola modalidad** por semana; podrás volver a solicitar otro <t:{ts}:R> (<t:{ts}:f>).",
+                ephemeral=True,
+            )
+
+        canal_abierto = usuario_tiene_ht3_abierto(guild, user_id)
+        if canal_abierto:
+            return await interaction.response.send_message(
+                f"⚠️ Ya tienes una sala **HT3+** abierta en {canal_abierto.mention}.",
+                ephemeral=True,
+            )
+
+        miembro = guild.get_member(user_id) if guild else None
         opciones_ht3 = obtener_modalidades_ht3_plus(guild, miembro or interaction.user) if guild else []
 
         if not opciones_ht3:
@@ -1966,6 +2042,8 @@ class SolicitudHT3View(discord.ui.View):
 
         categoria_id = interaction.channel.category.id if (interaction.channel and interaction.channel.category) else None
         await interaction.response.send_message(
+            "⚠️ **Advertencia:** solo puedes escoger un **High Test HT3+** de **una sola modalidad**. "
+            "Al crear tu sala, se aplicará un **cooldown de 1 semana** y **NO podrás hacer el test HT3+ de ninguna otra modalidad** hasta cumplirlo.\n\n"
             "👑 Selecciona la modalidad en la que tienes **MT3+** y deseas ser testeado:",
             view=SeleccionModalidadHT3View(opciones_ht3, categoria_id),
             ephemeral=True,
