@@ -1,263 +1,648 @@
 import asyncio
-from datetime import datetime, timezone
+import json
 import os
-import time
+from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
+
 import aiohttp
 import discord
-from discord.ext import commands
+from discord.ext import commands, tasks
+
 from keep_alive import keep_alive
 
-# ===================== CONFIGURACIÓN =====================
-MAX_USUARIOS = 6
-COOLDOWN_DIAS = 3
-COOLDOWN_SEGUNDOS = COOLDOWN_DIAS * 24 * 60 * 60
-COOLDOWN_AFK_HORAS = 6
-COOLDOWN_AFK_SEGUNDOS = COOLDOWN_AFK_HORAS * 60 * 60
-LIMITAR_TESTER_A_UNO = True
+# ==========================================
+# CONFIGURACIÓN GENERAL
+# ==========================================
+DISCORD_TOKEN = os.getenv("DISCORD_TOKEN", "").strip()
+SUPABASE_URL = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
+SUPABASE_KEY = os.getenv("SUPABASE_KEY", "").strip()
 
-ROL_TESTER_DEFAULT = "Tester"
-CATEGORIA_ATENCIONES = "ATENCIONES"
-CANAL_DB = "bot-db"
-CANAL_LOGS = "logs-tests"
+COOLDOWN_NORMAL_HORAS = 72  # 3 días tras terminar test
+COOLDOWN_AFK_HORAS = 6      # 6 horas por AFK
+SYNC_PREMIUM_HORAS = 6      # Cada cuántas horas revisa cambios de nick en Mojang
 
-# Supabase (se configuran en Environment Variables de Render)
-SUPABASE_URL = os.environ.get(
-    "SUPABASE_URL", "https://dzvykwoccbkutgjuugsx.supabase.co"
-).strip().rstrip("/")
-SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "").strip()
+# Orden importante: modalidades compuestas antes que las simples
+MODOS_CONFIG = [
+    ("spearmace", "Spear Mace", ["spear-mace", "spearmace", "spear"]),
+    ("dsmp", "DSMP", ["dsmp"]),
+    ("nethpot", "NethPot", ["nethpot", "neth-pot", "neth"]),
+    ("crystal", "Crystal", ["crystal", "cpvp", "vanilla"]),
+    ("sword", "Sword", ["sword"]),
+    ("uhc", "UHC", ["uhc"]),
+    ("axe", "Axe", ["axe"]),
+    ("pot", "Pot", ["pot"]),
+    ("smp", "SMP", ["smp"]),
+    ("mace", "Mace", ["mace"]),
+]
 
-TIERS_VALIDOS = {
+MODOS_SUPABASE = {codigo: nombre for codigo, nombre, _ in MODOS_CONFIG}
+
+TIERS_VALIDOS = [
     "HT1", "MT1", "LT1",
     "HT2", "MT2", "LT2",
     "HT3", "MT3", "LT3",
     "HT4", "MT4", "LT4",
     "HT5", "MT5", "LT5",
-}
+]
 
-# Desde HT3 hacia arriba se publican en high-results
-TIERS_HIGH_RESULTS = {"HT1", "MT1", "LT1", "HT2", "MT2", "LT2", "HT3"}
-
-# Reacciones automáticas debajo de cada resultado (igual a la imagen)
-REACCIONES_RESULTADO = ("👑", "🥳", "😱", "😭", "😂", "💀")
-
-# Mapeo exacto con los gamemode_id de tu Supabase / app.js
-MODOS_SUPABASE = {
-    "vanilla": "Crystal",
-    "sword": "Sword",
-    "nethpot": "NetherPot",
-    "uhc": "UHC",
-    "axe": "Axe",
-    "pot": "Diamond Pot",
-    "smp": "SMP",
-    "mace": "Mace",
-    "spearmace": "Spear Mace",
-    "dsmp": "DSMP",
-}
-
-ALIAS_MODOS = {
-    "crystal": "vanilla",
-    "vanilla": "vanilla",
-    "cpvp": "vanilla",
-    "sword": "sword",
-    "nethpot": "nethpot",
-    "netherpot": "nethpot",
-    "neth": "nethpot",
-    "uhc": "uhc",
-    "axe": "axe",
-    "diamondpot": "pot",
-    "diamond pot": "pot",
-    "diapot": "pot",
-    "pot": "pot",
-    "dsmp": "dsmp",
-    "smp": "smp",
-    "spearmace": "spearmace",
-    "spear mace": "spearmace",
-    "spear-mace": "spearmace",
-    "spear": "spearmace",
-    "mace": "mace",
-}
-# =========================================================
+HIGH_TIERS = {"HT3", "LT2", "MT2", "HT2", "LT1", "MT1", "HT1"}
+REACCIONES_RESULTADO = ["👑", "🔥", "⚔️", "💀", "👏", "🎉"]
 
 intents = discord.Intents.default()
 intents.message_content = True
 intents.members = True
-bot = commands.Bot(command_prefix="!", intents=intents)
+intents.guilds = True
 
-colas = {}
-roles_por_canal = {}
-atenciones_activas = {}
-testers_ocupados = {}
-cooldowns = {}
-stats_testers = {}
-inicializado = False
+bot = commands.Bot(command_prefix="!", intents=intents, help_command=None)
+
+# ==========================================
+# ESTADO EN MEMORIA + PERSISTENCIA (#bot-db)
+# ==========================================
+db_data = {
+    "tester_roles": {},  # {str(waitlist_channel_id): role_id}
+    "cooldowns": {},     # {"user_id:gamemode_id": iso_utc_str}
+}
+
+waitlists_abiertas = {}   # {waitlist_channel_id: {"queue": [user_id, ...], "tester_channel_id": int}}
+tester_a_waitlist = {}    # {tester_channel_id: waitlist_channel_id}
+tests_activos = {}        # {test_channel_id: {"user_id": int, "tester_id": int, "mode": str, "nick": str, "region": str}}
+db_lock = asyncio.Lock()
 
 
-def limpiar_texto_topic(texto: str) -> str:
-    return texto.replace("|", "").replace(":", "").strip()
+def detectar_modalidad(nombre_canal: str):
+    nombre = nombre_canal.lower()
+    for codigo, display, keywords in MODOS_CONFIG:
+        if any(k in nombre for k in keywords):
+            return codigo, display
+    return None, None
 
 
-def parsear_topic(topic=None) -> dict:
+def buscar_rol_tester_auto(guild: discord.Guild, gamemode_id: str):
+    if not gamemode_id:
+        return None
+    keywords = []
+    for codigo, _, kws in MODOS_CONFIG:
+        if codigo == gamemode_id:
+            keywords = kws
+            break
+
+    candidatos = [r for r in guild.roles if "tester" in r.name.lower()]
+    for rol in candidatos:
+        rname = rol.name.lower()
+        if gamemode_id == "smp" and "dsmp" in rname:
+            continue
+        if gamemode_id == "pot" and "neth" in rname:
+            continue
+        if gamemode_id == "mace" and "spear" in rname:
+            continue
+        if any(k in rname for k in keywords):
+            return rol
+    return None
+
+
+def buscar_canal_por_nombre(guild: discord.Guild, palabra: str, excluir: str = None):
+    palabra = palabra.lower()
+    excluir = excluir.lower() if excluir else None
+    for ch in guild.text_channels:
+        cname = ch.name.lower()
+        if palabra in cname and (not excluir or excluir not in cname):
+            return ch
+    return None
+
+
+def formatear_nombre_tier(codigo: str | None) -> str:
+    if not codigo:
+        return "Unranked"
+    c = codigo.strip().upper()
+    if len(c) == 3 and c[0] in ("H", "M", "L") and c[1] == "T" and c[2].isdigit():
+        prefijo = {"H": "High", "M": "Mid", "L": "Low"}[c[0]]
+        return f"{prefijo} Tier {c[2]}"
+    return c
+
+
+def es_staff(member: discord.Member) -> bool:
+    perms = member.guild_permissions
+    return perms.administrator or perms.manage_channels
+
+
+def es_tester_de_canal(member: discord.Member, waitlist_channel_id: int) -> bool:
+    if es_staff(member):
+        return True
+    role_id = db_data["tester_roles"].get(str(waitlist_channel_id))
+    if role_id and any(r.id == role_id for r in member.roles):
+        return True
+    return False
+
+
+def obtener_rol_tester(guild: discord.Guild, channel: discord.TextChannel):
+    role_id = db_data["tester_roles"].get(str(channel.id))
+    if role_id:
+        rol = guild.get_role(role_id)
+        if rol:
+            return rol
+    modo_id, _ = detectar_modalidad(channel.name)
+    rol_auto = buscar_rol_tester_auto(guild, modo_id)
+    if rol_auto:
+        db_data["tester_roles"][str(channel.id)] = rol_auto.id
+    return rol_auto
+
+
+def parsear_topic(topic: str | None) -> dict:
     datos = {}
     if not topic:
         return datos
     for parte in topic.split("|"):
-        if ":" in parte:
-            k, v = parte.split(":", 1)
+        if "=" in parte:
+            k, v = parte.split("=", 1)
             datos[k.strip()] = v.strip()
     return datos
 
 
-def construir_topic(info: dict) -> str:
-    return (
-        f"tester:{info['tester_id']}|user:{info['user_id']}|queue:{info['queue_id']}"
-        f"|nick:{info.get('nick', '')}|region:{info.get('region', '')}"
-        f"|start:{info.get('start', int(time.time()))}"
-    )
+def construir_topic(datos: dict) -> str:
+    return "|".join(f"{k}={v}" for k, v in datos.items())
 
 
-def formatear_duracion(segundos: int) -> str:
-    segundos = max(0, int(segundos))
-    minutos, seg = divmod(segundos, 60)
-    horas, minutos = divmod(minutos, 60)
-    if horas:
-        return f"{horas}h {minutos}m {seg}s"
-    if minutos:
-        return f"{minutos}m {seg}s"
-    return f"{seg}s"
+async def cargar_db(guild: discord.Guild):
+    canal_db = buscar_canal_por_nombre(guild, "bot-db")
+    if not canal_db:
+        return
+    try:
+        async for msg in canal_db.history(limit=15):
+            if msg.author == bot.user and msg.content.startswith("```json"):
+                crudo = msg.content.replace("```json", "").replace("```", "").strip()
+                cargado = json.loads(crudo)
+                db_data["tester_roles"].update(cargado.get("tester_roles", {}))
+                db_data["cooldowns"].update(cargado.get("cooldowns", {}))
+                return
+    except Exception as e:
+        print(f"⚠️ Error leyendo #bot-db: {e}")
 
 
-def formatear_nombre_tier(codigo: str) -> str:
-    if not codigo:
-        return "Unranked"
-    c = codigo.strip().upper()
-    if c in ("UNRANKED", "SIN TIER", "NONE", "N/A"):
-        return "Unranked"
-    prefijos = {"HT": "High Tier", "MT": "Mid Tier", "LT": "Low Tier"}
-    if len(c) == 3 and c[:2] in prefijos and c[2].isdigit():
-        return f"{prefijos[c[:2]]} {c[2]}"
-    return codigo.strip()
+async def guardar_db(guild: discord.Guild):
+    canal_db = buscar_canal_por_nombre(guild, "bot-db")
+    if not canal_db:
+        return
+    async with db_lock:
+        ahora = datetime.now(timezone.utc)
+        limpios = {}
+        for k, iso_str in db_data["cooldowns"].items():
+            try:
+                fin = datetime.fromisoformat(iso_str)
+                if fin > ahora:
+                    limpios[k] = iso_str
+            except Exception:
+                pass
+        db_data["cooldowns"] = limpios
+
+        payload = f"```json\n{json.dumps(db_data, ensure_ascii=False)}\n```"
+        try:
+            async for msg in canal_db.history(limit=10):
+                if msg.author == bot.user and msg.content.startswith("```json"):
+                    await msg.edit(content=payload)
+                    return
+            await canal_db.send(payload)
+        except Exception as e:
+            print(f"⚠️ Error guardando en #bot-db: {e}")
 
 
-def resolver_gamemode_id(texto: str):
-    if not texto:
+def obtener_cooldown(user_id: int, gamemode_id: str):
+    clave = f"{user_id}:{gamemode_id}"
+    iso_str = db_data["cooldowns"].get(clave)
+    if not iso_str:
         return None
-    limpio = texto.strip().lower().replace("_", " ")
-    if limpio in ALIAS_MODOS:
-        return ALIAS_MODOS[limpio]
-    sin_espacios = limpio.replace(" ", "").replace("-", "")
-    if sin_espacios in ALIAS_MODOS:
-        return ALIAS_MODOS[sin_espacios]
-    for clave in sorted(ALIAS_MODOS.keys(), key=len, reverse=True):
-        if clave in limpio or clave in sin_espacios:
-            return ALIAS_MODOS[clave]
+    try:
+        fin = datetime.fromisoformat(iso_str)
+        if fin > datetime.now(timezone.utc):
+            return fin
+    except Exception:
+        pass
+    db_data["cooldowns"].pop(clave, None)
     return None
 
 
-def get_cola(channel_id: int) -> dict:
-    if channel_id not in colas:
-        colas[channel_id] = {
-            "abierta": False,
-            "usuarios": [],
-            "tester_channel_id": None,
-            "tester_message_id": None,
-            "panel_message_id": None,
-        }
-    return colas[channel_id]
+async def aplicar_cooldown(guild: discord.Guild, user_id: int, gamemode_id: str, horas: int):
+    fin = datetime.now(timezone.utc) + timedelta(hours=horas)
+    db_data["cooldowns"][f"{user_id}:{gamemode_id}"] = fin.isoformat()
+    await guardar_db(guild)
+    return fin
 
 
-def obtener_todos_roles_tester(guild: discord.Guild) -> list:
-    return [r for r in guild.roles if "tester" in r.name.lower()]
+async def enviar_log(guild: discord.Guild, titulo: str, descripcion: str, color=discord.Color.blurple()):
+    canal_logs = buscar_canal_por_nombre(guild, "logs-tests")
+    if not canal_logs:
+        return
+    try:
+        embed = discord.Embed(
+            title=titulo,
+            description=descripcion,
+            color=color,
+            timestamp=datetime.now(timezone.utc),
+        )
+        await canal_logs.send(embed=embed)
+    except Exception:
+        pass
 
 
-def obtener_rol_tester_canal(guild: discord.Guild, channel_id: int):
-    # 1. Rol configurado con !panel @Rol o !settester @Rol
-    rol_id = roles_por_canal.get(channel_id)
-    if rol_id:
-        rol = guild.get_role(rol_id)
-        if rol:
-            return rol
-
-    # 2. Detección automática emparejando la modalidad del canal con el rol de Tester
-    canal = guild.get_channel(channel_id)
-    if canal:
-        gid_canal = resolver_gamemode_id(canal.name)
-        if gid_canal:
-            for rol in obtener_todos_roles_tester(guild):
-                nombre_sin_tester = rol.name.lower().replace("tester", "").strip()
-                if resolver_gamemode_id(nombre_sin_tester) == gid_canal:
-                    return rol
-
-        nombre_canal = canal.name.lower()
-        candidatos = []
-        for rol in obtener_todos_roles_tester(guild):
-            mod = rol.name.lower().replace("tester", "").strip()
-            if mod:
-                candidatos.append((len(mod), mod, rol))
-        for _, mod, rol in sorted(candidatos, key=lambda x: x[0], reverse=True):
-            if mod in nombre_canal:
-                return rol
-
-    # 3. Respaldo al rol general "Tester"
-    return discord.utils.get(guild.roles, name=ROL_TESTER_DEFAULT)
+# ==========================================
+# API DE MOJANG (DETECCIÓN AUTOMÁTICA PREMIUM)
+# ==========================================
+async def consultar_mojang_por_nick(session: aiohttp.ClientSession, nick: str):
+    """Devuelve (uuid_sin_guiones, nick_oficial) si existe cuenta Premium, o (None, None)."""
+    url = f"https://api.mojang.com/users/profiles/minecraft/{quote(nick, safe='')}"
+    try:
+        async with session.get(url) as resp:
+            if resp.status == 200:
+                data = await resp.json()
+                uuid_mc = data.get("id")
+                nick_oficial = data.get("name")
+                if uuid_mc and nick_oficial:
+                    return uuid_mc.replace("-", "").lower(), nick_oficial
+    except Exception as e:
+        print(f"⚠️ Error consultando Mojang por nick ({nick}): {e}")
+    return None, None
 
 
-def es_tester_de_canal(member: discord.Member, channel_id: int) -> bool:
-    rol = obtener_rol_tester_canal(member.guild, channel_id)
-    return rol is not None and rol in member.roles
+async def consultar_mojang_por_uuid(session: aiohttp.ClientSession, mc_uuid: str):
+    """Devuelve (nick_actual, rate_limited) consultando el UUID inmutable en Mojang."""
+    uuid_limpio = mc_uuid.replace("-", "").lower()
+    urls = [
+        f"https://sessionserver.mojang.com/session/minecraft/profile/{uuid_limpio}",
+        f"https://api.minecraftservices.com/minecraft/profile/lookup/{uuid_limpio}",
+    ]
+    for url in urls:
+        try:
+            async with session.get(url) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    nombre = data.get("name")
+                    if nombre:
+                        return nombre, False
+                elif resp.status == 429:
+                    return None, True
+        except Exception as e:
+            print(f"⚠️ Error consultando Mojang por UUID ({uuid_limpio}): {e}")
+    return None, False
 
 
-def detectar_modalidad_canal(guild: discord.Guild, channel_id: int) -> str:
-    canal = guild.get_channel(channel_id)
-    if canal:
-        gid = resolver_gamemode_id(canal.name)
-        if gid:
-            return MODOS_SUPABASE[gid]
-    rol = obtener_rol_tester_canal(guild, channel_id)
-    if rol:
-        mod = rol.name.lower().replace("tester", "").strip()
-        gid = resolver_gamemode_id(mod)
-        if gid:
-            return MODOS_SUPABASE[gid]
-    return ""
-
-
-# ---------------- SUPABASE (LECTURA + ACTUALIZACIÓN WEB) ----------------
-
+# ==========================================
+# SUPABASE: REGISTRO + TIERS + AUTO-SYNC PREMIUM
+# ==========================================
 def headers_supabase(prefer: str = None) -> dict:
-    headers = {
+    h = {
         "apikey": SUPABASE_KEY,
+        "Authorization": f"Bearer {SUPABASE_KEY}",
         "Content-Type": "application/json",
     }
-    if SUPABASE_KEY.startswith("eyJ"):
-        headers["Authorization"] = f"Bearer {SUPABASE_KEY}"
     if prefer:
-        headers["Prefer"] = prefer
-    return headers
+        h["Prefer"] = prefer
+    return h
 
 
-async def obtener_tier_previo_supabase(nick: str, gamemode_id: str):
-    """Consulta el tier anterior real del jugador en esa modalidad (None si es nuevo)."""
+def escapar_ilike(texto: str) -> str:
+    return texto.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+async def obtener_registro_supabase(user_id: int, refrescar_mojang: bool = False):
+    """Lee el perfil en discord_profiles. Si es Premium y refrescar_mojang=True, actualiza su nick en vivo."""
+    if not SUPABASE_URL or not SUPABASE_KEY:
+        return None
+    timeout = aiohttp.ClientTimeout(total=12)
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(
+                f"{SUPABASE_URL}/rest/v1/discord_profiles"
+                f"?discord_id=eq.{user_id}&select=discord_id,username,region,mc_uuid,is_premium",
+                headers=headers_supabase(),
+            ) as resp:
+                if resp.status != 200:
+                    return None
+                filas = await resp.json()
+                if not filas:
+                    return None
+                perfil = filas[0]
+
+            if refrescar_mojang and perfil.get("is_premium") and perfil.get("mc_uuid"):
+                nick_actual, limitado = await consultar_mojang_por_uuid(session, perfil["mc_uuid"])
+                if not limitado and nick_actual and nick_actual != perfil["username"]:
+                    actualizado = await aplicar_cambio_nick_uuid(
+                        session, perfil["mc_uuid"], perfil["username"], nick_actual
+                    )
+                    if actualizado:
+                        perfil["username"] = nick_actual
+            return perfil
+    except Exception as e:
+        print(f"⚠️ Error leyendo discord_profiles: {e}")
+    return None
+
+
+async def buscar_jugador_supabase(session, user_id: int, nick: str, mc_uuid: str = None):
+    """Devuelve (por_discord, por_uuid, por_nick) en public.players."""
+    discord_str = str(user_id)
+    por_discord = None
+    por_uuid = None
+    por_nick = None
+
+    async with session.get(
+        f"{SUPABASE_URL}/rest/v1/players?discord_id=eq.{discord_str}&select=id,username,discord_id,mc_uuid,is_premium",
+        headers=headers_supabase(),
+    ) as resp:
+        if resp.status == 200:
+            filas = await resp.json()
+            if filas:
+                por_discord = filas[0]
+
+    if mc_uuid:
+        async with session.get(
+            f"{SUPABASE_URL}/rest/v1/players?mc_uuid=eq.{quote(mc_uuid, safe='')}&select=id,username,discord_id,mc_uuid,is_premium",
+            headers=headers_supabase(),
+        ) as resp:
+            if resp.status == 200:
+                filas = await resp.json()
+                if filas:
+                    por_uuid = filas[0]
+
+    nick_esc = quote(escapar_ilike(nick), safe="")
+    async with session.get(
+        f"{SUPABASE_URL}/rest/v1/players?username=ilike.{nick_esc}&select=id,username,discord_id,mc_uuid,is_premium",
+        headers=headers_supabase(),
+    ) as resp:
+        if resp.status == 200:
+            filas = await resp.json()
+            if filas:
+                por_nick = filas[0]
+
+    return por_discord, por_uuid, por_nick
+
+
+async def aplicar_cambio_nick_uuid(
+    session: aiohttp.ClientSession, mc_uuid: str, nick_viejo: str, nick_nuevo: str
+) -> bool:
+    """Actualiza el username en discord_profiles y players para un UUID Premium."""
+    headers_rep = headers_supabase(prefer="return=representation")
+    ahora_iso = datetime.now(timezone.utc).isoformat()
+    ok_algo = False
+
+    async with session.patch(
+        f"{SUPABASE_URL}/rest/v1/players?mc_uuid=eq.{quote(mc_uuid, safe='')}",
+        headers=headers_rep,
+        json={"username": nick_nuevo},
+    ) as resp:
+        if resp.status in (200, 201, 204):
+            ok_algo = True
+        else:
+            print(f"⚠️ Conflicto actualizando players para UUID {mc_uuid} ({nick_viejo} -> {nick_nuevo}): {resp.status}")
+
+    async with session.patch(
+        f"{SUPABASE_URL}/rest/v1/discord_profiles?mc_uuid=eq.{quote(mc_uuid, safe='')}",
+        headers=headers_rep,
+        json={"username": nick_nuevo, "updated_at": ahora_iso},
+    ) as resp:
+        if resp.status in (200, 201, 204):
+            ok_algo = True
+        else:
+            print(f"⚠️ Conflicto actualizando discord_profiles para UUID {mc_uuid}: {resp.status}")
+
+    return ok_algo
+
+
+async def sincronizar_nicks_premium(guild_log: discord.Guild = None):
+    """Revisa todos los jugadores Premium por UUID en Mojang y actualiza su nick en Supabase."""
+    if not SUPABASE_URL or not SUPABASE_KEY:
+        return 0, [], "Falta configurar SUPABASE_KEY."
+
+    timeout = aiohttp.ClientTimeout(total=120)
+    mapa_uuids = {}
+    cambios = []
+
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            for tabla in ("discord_profiles", "players"):
+                async with session.get(
+                    f"{SUPABASE_URL}/rest/v1/{tabla}?is_premium=eq.true&mc_uuid=not.is.null&select=username,mc_uuid,discord_id",
+                    headers=headers_supabase(),
+                ) as resp:
+                    if resp.status == 200:
+                        filas = await resp.json()
+                        for f in filas:
+                            u = f.get("mc_uuid")
+                            if u and u not in mapa_uuids:
+                                mapa_uuids[u] = {
+                                    "username": f.get("username", ""),
+                                    "discord_id": f.get("discord_id"),
+                                }
+
+            revisados = 0
+            for mc_uuid, info in mapa_uuids.items():
+                nick_guardado = info["username"]
+                nick_actual, limitado = await consultar_mojang_por_uuid(session, mc_uuid)
+                revisados += 1
+
+                if limitado:
+                    print("⚠️ Mojang aplicó rate limit temporal; se continuará en el próximo ciclo.")
+                    break
+
+                if nick_actual and nick_actual != nick_guardado:
+                    ok = await aplicar_cambio_nick_uuid(session, mc_uuid, nick_guardado, nick_actual)
+                    if ok:
+                        cambios.append((nick_guardado, nick_actual, info.get("discord_id")))
+
+                await asyncio.sleep(0.6)
+
+        if cambios:
+            destinos = [guild_log] if guild_log else list(bot.guilds)
+            lineas = []
+            for viejo, nuevo, did in cambios:
+                mencion = f" (<@{did}>)" if did else ""
+                lineas.append(f"• `{viejo}` → **`{nuevo}`**{mencion}")
+            texto = "\n".join(lineas)
+            for g in destinos:
+                if g:
+                    await enviar_log(
+                        g,
+                        "💎 Sincronización Automática de Nicks Premium",
+                        f"Se actualizaron **{len(cambios)}** nick(s) en la página web desde Mojang:\n\n{texto}",
+                        color=discord.Color.teal(),
+                    )
+
+        return revisados, cambios, None
+    except Exception as e:
+        return 0, cambios, str(e)
+
+
+async def registrar_o_actualizar_perfil(user_id: int, nick: str, region: str):
+    """Detecta automáticamente en Mojang si el nick es Premium o No-Premium y guarda/sincroniza."""
+    if not SUPABASE_URL or not SUPABASE_KEY:
+        return False, "⚠️ El bot no tiene configurado `SUPABASE_KEY` en Render.", False, nick, None
+
+    discord_str = str(user_id)
+    headers_rep = headers_supabase(prefer="return=representation")
+    headers_upsert = headers_supabase(
+        prefer="resolution=merge-duplicates,return=representation"
+    )
+    timeout = aiohttp.ClientTimeout(total=15)
+
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            # Detección automática contra Mojang
+            mc_uuid, nick_oficial = await consultar_mojang_por_nick(session, nick)
+            es_premium = bool(mc_uuid)
+            if es_premium:
+                nick = nick_oficial  # Capitalización oficial de Mojang
+
+                # Verificar que otro Discord no tenga ese mismo UUID
+                async with session.get(
+                    f"{SUPABASE_URL}/rest/v1/discord_profiles"
+                    f"?mc_uuid=eq.{quote(mc_uuid, safe='')}&select=discord_id,username",
+                    headers=headers_supabase(),
+                ) as resp:
+                    if resp.status == 200:
+                        filas_u = await resp.json()
+                        for f in filas_u:
+                            if f.get("discord_id") != discord_str:
+                                return (
+                                    False,
+                                    f"❌ La cuenta Premium **`{nick}`** ya está vinculada a otro usuario (<@{f['discord_id']}>).",
+                                    False,
+                                    nick,
+                                    None,
+                                )
+
+            # 1. Verificar que otro Discord no tenga ese mismo nick en discord_profiles
+            nick_esc = quote(escapar_ilike(nick), safe="")
+            async with session.get(
+                f"{SUPABASE_URL}/rest/v1/discord_profiles"
+                f"?username=ilike.{nick_esc}&select=discord_id,username",
+                headers=headers_supabase(),
+            ) as resp:
+                if resp.status != 200:
+                    detalle = (await resp.text())[:180]
+                    return False, f"⚠️ Error consultando registros ({resp.status}): `{detalle}`", False, nick, None
+                existentes = await resp.json()
+                for fila in existentes:
+                    if fila.get("discord_id") != discord_str:
+                        return (
+                            False,
+                            f"❌ El nick **`{nick}`** ya está registrado por otro usuario (<@{fila['discord_id']}>).",
+                            False,
+                            nick,
+                            None,
+                        )
+
+            # 2. Verificar también en public.players
+            por_discord, por_uuid, por_nick = await buscar_jugador_supabase(
+                session, user_id, nick, mc_uuid=mc_uuid
+            )
+            if por_uuid and por_uuid.get("discord_id") and por_uuid.get("discord_id") != discord_str:
+                return (
+                    False,
+                    f"❌ La cuenta Premium **`{nick}`** ya pertenece a otro perfil en la web (<@{por_uuid['discord_id']}>).",
+                    False,
+                    nick,
+                    None,
+                )
+            if por_nick:
+                dueno = por_nick.get("discord_id")
+                if dueno and dueno != discord_str:
+                    return (
+                        False,
+                        f"❌ El nick **`{nick}`** ya pertenece a otro perfil en la web (<@{dueno}>).",
+                        False,
+                        nick,
+                        None,
+                    )
+                if por_discord and por_nick["id"] != por_discord["id"] and not dueno:
+                    return (
+                        False,
+                        f"⚠️ Ya existe un perfil antiguo en la web con el nick `{nick}` sin Discord vinculado. Pide a un Admin que lo limpie.",
+                        False,
+                        nick,
+                        None,
+                    )
+
+            # 3. Guardar o actualizar en discord_profiles
+            ahora_iso = datetime.now(timezone.utc).isoformat()
+            async with session.post(
+                f"{SUPABASE_URL}/rest/v1/discord_profiles?on_conflict=discord_id",
+                headers=headers_upsert,
+                json={
+                    "discord_id": discord_str,
+                    "username": nick,
+                    "region": region,
+                    "mc_uuid": mc_uuid,
+                    "is_premium": es_premium,
+                    "updated_at": ahora_iso,
+                },
+            ) as resp:
+                if resp.status not in (200, 201):
+                    detalle = (await resp.text())[:180]
+                    return False, f"⚠️ Error guardando registro ({resp.status}): `{detalle}`", False, nick, None
+
+            # 4. Si ya existe en public.players, actualizarle nick, región y estado Premium/UUID
+            nota_web = ""
+            objetivo = por_discord or (por_uuid if (por_uuid and not por_uuid.get("discord_id")) else None)
+            if not objetivo and por_nick and not por_nick.get("discord_id"):
+                objetivo = por_nick
+
+            if objetivo:
+                nick_viejo = objetivo.get("username", "")
+                async with session.patch(
+                    f"{SUPABASE_URL}/rest/v1/players?id=eq.{objetivo['id']}",
+                    headers=headers_rep,
+                    json={
+                        "username": nick,
+                        "region": region,
+                        "discord_id": discord_str,
+                        "mc_uuid": mc_uuid,
+                        "is_premium": es_premium,
+                    },
+                ) as resp:
+                    if resp.status in (200, 201, 204):
+                        if nick_viejo and nick_viejo.lower() != nick.lower():
+                            nota_web = f"\n🌐 Tu perfil en la web se actualizó de **`{nick_viejo}`** a **`{nick}`** conservando todos tus tiers."
+                        else:
+                            nota_web = "\n🌐 Tu perfil en la página web quedó sincronizado."
+
+        tipo_txt = (
+            "💎 **Premium detectado** *(Auto-Sync activado: si cambias de nick en Minecraft, la web se actualizará sola)*"
+            if es_premium
+            else "🎮 **No-Premium detectado** *(si cambias de nick, actualízalo aquí mismo para conservar tus tiers)*"
+        )
+        return (
+            True,
+            f"✅ Registro guardado correctamente:\n• **Nick:** `{nick}`\n• **Región:** `{region}`\n• **Estado:** {tipo_txt}{nota_web}",
+            es_premium,
+            nick,
+            mc_uuid,
+        )
+    except Exception as e:
+        return False, f"⚠️ Error de conexión con Supabase: `{e}`", False, nick, None
+
+
+async def obtener_tier_previo_supabase(user_id: int, nick: str, gamemode_id: str, mc_uuid: str = None):
+    """Busca el tier anterior por Discord ID / UUID primero (sobrevive cambios de nick)."""
     if not SUPABASE_URL or not SUPABASE_KEY:
         return None
 
     timeout = aiohttp.ClientTimeout(total=10)
     try:
         async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.get(
-                f"{SUPABASE_URL}/rest/v1/players?username=eq.{quote(nick)}&select=id",
-                headers=headers_supabase(),
-            ) as resp:
-                if resp.status != 200:
-                    return None
-                jugadores = await resp.json()
-                if not jugadores:
-                    return None
-                player_id = jugadores[0]["id"]
+            por_discord, por_uuid, por_nick = await buscar_jugador_supabase(
+                session, user_id, nick, mc_uuid=mc_uuid
+            )
 
+            jugador = por_discord or por_uuid
+            if not jugador and por_nick and (
+                not por_nick.get("discord_id") or por_nick.get("discord_id") == str(user_id)
+            ):
+                jugador = por_nick
+
+            if not jugador:
+                return None
+
+            player_id = jugador["id"]
             async with session.get(
                 f"{SUPABASE_URL}/rest/v1/player_tiers"
-                f"?player_id=eq.{player_id}&gamemode_id=eq.{quote(gamemode_id)}&select=tier_code",
+                f"?player_id=eq.{player_id}&gamemode_id=eq.{quote(gamemode_id, safe='')}&select=tier_code",
                 headers=headers_supabase(),
             ) as resp:
                 if resp.status != 200:
@@ -271,41 +656,123 @@ async def obtener_tier_previo_supabase(nick: str, gamemode_id: str):
 
 
 async def guardar_tier_supabase(
-    nick: str, region: str, gamemode_id: str, tier_code: str
+    user_id: int,
+    nick: str,
+    region: str,
+    gamemode_id: str,
+    tier_code: str,
+    mc_uuid: str = None,
+    is_premium: bool = False,
 ):
-    """Crea al jugador si es nuevo o actualiza su tier y región si ya existía."""
+    """Vincula por Discord ID y UUID Premium: actualiza el nick si cambió y evita duplicados."""
     if not SUPABASE_URL or not SUPABASE_KEY:
         return (
             False,
             "⚠️ Falta configurar `SUPABASE_KEY` en Render (no se actualizó la web).",
         )
 
-    headers = headers_supabase(
+    discord_str = str(user_id)
+    headers_rep = headers_supabase(prefer="return=representation")
+    headers_upsert = headers_supabase(
         prefer="resolution=merge-duplicates,return=representation"
     )
     timeout = aiohttp.ClientTimeout(total=15)
 
     try:
         async with aiohttp.ClientSession(timeout=timeout) as session:
-            # 1. Crear o actualizar jugador en `players`
-            async with session.post(
-                f"{SUPABASE_URL}/rest/v1/players?on_conflict=username",
-                headers=headers,
-                json={"username": nick, "region": region},
-            ) as resp:
-                if resp.status not in (200, 201):
-                    detalle = (await resp.text())[:180]
-                    return False, f"⚠️ Error Supabase (players {resp.status}): `{detalle}`"
-                filas = await resp.json()
-                if not filas:
-                    return False, "⚠️ Supabase no devolvió el ID del jugador."
-                player_id = filas[0]["id"]
+            por_discord, por_uuid, por_nick = await buscar_jugador_supabase(
+                session, user_id, nick, mc_uuid=mc_uuid
+            )
+            nota_cambio = ""
 
-            # 2. Insertar o actualizar tier en `player_tiers`
+            if por_uuid and por_uuid.get("discord_id") and por_uuid.get("discord_id") != discord_str:
+                return (
+                    False,
+                    f"⚠️ Esa cuenta Premium ya pertenece a otro usuario (<@{por_uuid['discord_id']}>). No se actualizó la web.",
+                )
+
+            existente = por_discord or por_uuid
+            if existente:
+                if por_nick and por_nick["id"] != existente["id"]:
+                    dueno = por_nick.get("discord_id")
+                    if dueno:
+                        return (
+                            False,
+                            f"⚠️ El nick `{nick}` ya pertenece a otro usuario (<@{dueno}>). No se actualizó la web.",
+                        )
+                    return (
+                        False,
+                        f"⚠️ Ya existe un registro antiguo con el nick `{nick}` sin Discord vinculado. Bórralo en Supabase primero.",
+                    )
+
+                player_id = existente["id"]
+                nick_anterior = existente.get("username", "")
+                async with session.patch(
+                    f"{SUPABASE_URL}/rest/v1/players?id=eq.{player_id}",
+                    headers=headers_rep,
+                    json={
+                        "username": nick,
+                        "region": region,
+                        "discord_id": discord_str,
+                        "mc_uuid": mc_uuid,
+                        "is_premium": is_premium,
+                    },
+                ) as resp:
+                    if resp.status not in (200, 201, 204):
+                        detalle = (await resp.text())[:180]
+                        return False, f"⚠️ Error al actualizar jugador ({resp.status}): `{detalle}`"
+
+                if nick_anterior and nick_anterior.lower() != nick.lower():
+                    nota_cambio = f" *(nick actualizado: `{nick_anterior}` → `{nick}`)*"
+
+            elif por_nick:
+                dueno = por_nick.get("discord_id")
+                if dueno and dueno != discord_str:
+                    return (
+                        False,
+                        f"⚠️ El nick `{nick}` ya está vinculado a otro usuario (<@{dueno}>).",
+                    )
+
+                player_id = por_nick["id"]
+                async with session.patch(
+                    f"{SUPABASE_URL}/rest/v1/players?id=eq.{player_id}",
+                    headers=headers_rep,
+                    json={
+                        "username": nick,
+                        "region": region,
+                        "discord_id": discord_str,
+                        "mc_uuid": mc_uuid,
+                        "is_premium": is_premium,
+                    },
+                ) as resp:
+                    if resp.status not in (200, 201, 204):
+                        detalle = (await resp.text())[:180]
+                        return False, f"⚠️ Error al vincular jugador ({resp.status}): `{detalle}`"
+
+            else:
+                async with session.post(
+                    f"{SUPABASE_URL}/rest/v1/players",
+                    headers=headers_rep,
+                    json={
+                        "username": nick,
+                        "region": region,
+                        "discord_id": discord_str,
+                        "mc_uuid": mc_uuid,
+                        "is_premium": is_premium,
+                    },
+                ) as resp:
+                    if resp.status not in (200, 201):
+                        detalle = (await resp.text())[:180]
+                        return False, f"⚠️ Error al crear jugador ({resp.status}): `{detalle}`"
+                    filas = await resp.json()
+                    if not filas:
+                        return False, "⚠️ Supabase no devolvió el ID del jugador."
+                    player_id = filas[0]["id"]
+
             ahora_iso = datetime.now(timezone.utc).isoformat()
             async with session.post(
                 f"{SUPABASE_URL}/rest/v1/player_tiers?on_conflict=player_id,gamemode_id",
-                headers=headers,
+                headers=headers_upsert,
                 json={
                     "player_id": player_id,
                     "gamemode_id": gamemode_id,
@@ -318,1540 +785,1111 @@ async def guardar_tier_supabase(
                     return False, f"⚠️ Error Supabase (player_tiers {resp.status}): `{detalle}`"
 
         nombre_modo = MODOS_SUPABASE.get(gamemode_id, gamemode_id)
-        return True, f"🌐 Web actualizada: `{nick}` → **`{tier_code}`** en **{nombre_modo}**."
+        return (
+            True,
+            f"🌐 Web actualizada: `{nick}` → **`{tier_code}`** en **{nombre_modo}**{nota_cambio}.",
+        )
     except Exception as e:
         return False, f"⚠️ Error de conexión con Supabase: `{e}`"
 
 
-# ---------------- CANALES INTERNOS Y PERSISTENCIA ----------------
-
-async def obtener_o_crear_categoria(guild: discord.Guild, nombre: str):
-    cat = discord.utils.find(
-        lambda c: c.name.lower() == nombre.lower(), guild.categories
-    )
-    if cat:
-        return cat
-    try:
-        return await guild.create_category(
-            name=nombre, reason="Categoría para canales privados 1 a 1"
-        )
-    except Exception as e:
-        print(f"⚠️ No se pudo crear categoría {nombre}: {e}")
-        return None
-
-
-async def obtener_canal_privado_admin(
-    guild: discord.Guild, nombre: str, topic: str
-):
-    canal = discord.utils.get(guild.text_channels, name=nombre)
-    if canal:
-        return canal
-
-    overwrites = {
-        guild.default_role: discord.PermissionOverwrite(
-            view_channel=False, send_messages=False
-        ),
-        guild.me: discord.PermissionOverwrite(
-            view_channel=True,
-            send_messages=True,
-            read_message_history=True,
-            manage_channels=True,
-            manage_messages=True,
-        ),
-    }
-    for r in obtener_todos_roles_tester(guild):
-        overwrites[r] = discord.PermissionOverwrite(
-            view_channel=False, send_messages=False
-        )
-
-    try:
-        return await guild.create_text_channel(
-            name=nombre,
-            overwrites=overwrites,
-            topic=topic,
-            reason=f"Canal interno automático #{nombre}",
-        )
-    except Exception as e:
-        print(f"⚠️ No se pudo crear #{nombre}: {e}")
-        return None
-
-
-def buscar_canal_resultados(guild: discord.Guild, es_high: bool):
-    if es_high:
-        canal = discord.utils.find(
-            lambda c: "high-results" in c.name.lower()
-            or "high_results" in c.name.lower(),
-            guild.text_channels,
-        )
-        if canal:
-            return canal
-
-    return discord.utils.find(
-        lambda c: "results" in c.name.lower() and "high" not in c.name.lower(),
-        guild.text_channels,
-    )
-
-
-async def cargar_y_limpiar_db(guild: discord.Guild):
-    canal = discord.utils.get(guild.text_channels, name=CANAL_DB)
-    if not canal:
-        return
-
-    ahora = time.time()
-    ultimos_cd = {}
-    ultimos_rol = {}
-    mensajes_obsoletos = []
-
-    try:
-        async for msg in canal.history(limit=1000, oldest_first=True):
-            partes = msg.content.strip().split("|")
-            try:
-                if len(partes) == 4 and partes[0] == "CD":
-                    clave = (int(partes[1]), int(partes[2]))
-                    exp = int(partes[3])
-                    if clave in ultimos_cd:
-                        mensajes_obsoletos.append(ultimos_cd[clave])
-                    if exp > ahora:
-                        cooldowns[clave] = exp
-                        ultimos_cd[clave] = msg
-                    else:
-                        cooldowns.pop(clave, None)
-                        ultimos_cd.pop(clave, None)
-                        mensajes_obsoletos.append(msg)
-
-                elif len(partes) == 3 and partes[0] == "DEL":
-                    clave = (int(partes[1]), int(partes[2]))
-                    if clave in ultimos_cd:
-                        mensajes_obsoletos.append(ultimos_cd.pop(clave))
-                    cooldowns.pop(clave, None)
-                    mensajes_obsoletos.append(msg)
-
-                elif len(partes) == 3 and partes[0] == "ROLE":
-                    ch_id = int(partes[1])
-                    rol_id = int(partes[2])
-                    if ch_id in ultimos_rol:
-                        mensajes_obsoletos.append(ultimos_rol[ch_id])
-                    roles_por_canal[ch_id] = rol_id
-                    ultimos_rol[ch_id] = msg
-            except ValueError:
-                continue
-
-        if mensajes_obsoletos:
-            for viejo in mensajes_obsoletos[:40]:
-                try:
-                    await viejo.delete()
-                    await asyncio.sleep(0.4)
-                except Exception:
-                    break
-    except Exception as e:
-        print(f"⚠️ Error al cargar #{CANAL_DB} en {guild.name}: {e}")
-
-
-async def guardar_rol_canal(guild: discord.Guild, channel_id: int, role_id: int):
-    roles_por_canal[channel_id] = role_id
-    canal_db = await obtener_canal_privado_admin(
-        guild,
-        CANAL_DB,
-        "Base de datos interna (cooldowns y roles por modalidad). No borrar.",
-    )
-    if canal_db:
-        try:
-            await canal_db.send(f"ROLE|{channel_id}|{role_id}")
-        except Exception as e:
-            print(f"⚠️ Error al guardar rol de canal: {e}")
-
-
-async def cargar_ranking_testers(guild: discord.Guild):
-    canal = discord.utils.get(guild.text_channels, name=CANAL_LOGS)
-    if not canal:
-        return
-
-    conteo = stats_testers.setdefault(guild.id, {})
-    try:
-        async for msg in canal.history(limit=1000):
-            if not msg.embeds:
-                continue
-            footer = msg.embeds[0].footer.text or ""
-            info = parsear_topic(footer)
-            if info.get("estado") == "completado" and "tester_id" in info:
-                try:
-                    t_id = int(info["tester_id"])
-                    conteo[t_id] = conteo.get(t_id, 0) + 1
-                except ValueError:
-                    continue
-    except Exception as e:
-        print(f"⚠️ Error al cargar ranking de testers en {guild.name}: {e}")
-
-
-async def reconstruir_atenciones_activas(guild: discord.Guild):
-    for canal in guild.text_channels:
-        info = parsear_topic(canal.topic)
-        if "tester" in info and "user" in info and "queue" in info:
-            try:
-                t_id = int(info["tester"])
-                u_id = int(info["user"])
-                q_id = int(info["queue"])
-                inicio = int(info.get("start", time.time()))
-                atenciones_activas[canal.id] = {
-                    "user_id": u_id,
-                    "queue_id": q_id,
-                    "tester_id": t_id,
-                    "nick": info.get("nick", ""),
-                    "region": info.get("region", ""),
-                    "start": inicio,
-                    "tier_entregado": None,
-                    "welcome_msg_id": None,
-                }
-                testers_ocupados[t_id] = canal.id
-            except ValueError:
-                continue
-
-
-async def registrar_cooldown(
-    guild: discord.Guild,
-    channel_id: int,
-    user_id: int,
-    segundos: int = COOLDOWN_SEGUNDOS,
-):
-    expira = int(time.time()) + segundos
-    cooldowns[(channel_id, user_id)] = expira
-
-    canal_db = await obtener_canal_privado_admin(
-        guild,
-        CANAL_DB,
-        "Base de datos interna (cooldowns y roles por modalidad). No borrar.",
-    )
-    if canal_db:
-        try:
-            await canal_db.send(f"CD|{channel_id}|{user_id}|{expira}")
-        except Exception as e:
-            print(f"⚠️ Error al guardar cooldown: {e}")
-
-
-async def borrar_cooldown(guild: discord.Guild, channel_id: int, user_id: int):
-    cooldowns.pop((channel_id, user_id), None)
-    canal_db = discord.utils.get(guild.text_channels, name=CANAL_DB)
-    if canal_db:
-        try:
-            await canal_db.send(f"DEL|{channel_id}|{user_id}")
-        except Exception as e:
-            print(f"⚠️ Error al borrar cooldown: {e}")
-
-
-def obtener_cooldown_activo(channel_id: int, user_id: int):
-    expira = cooldowns.get((channel_id, user_id))
-    if not expira:
-        return None
-    if expira <= time.time():
-        cooldowns.pop((channel_id, user_id), None)
-        return None
-    return expira
-
-
-async def registrar_log_test(
-    guild: discord.Guild,
-    tester: discord.Member,
-    user_id: int,
-    nick: str,
-    region: str,
-    estado: str,
-    duracion_seg: int,
-    tier_info=None,
-):
-    canal_logs = await obtener_canal_privado_admin(
-        guild,
-        CANAL_LOGS,
-        "Registro automático de atenciones y ranking de testers.",
-    )
-
-    if estado == "completado":
-        conteo = stats_testers.setdefault(guild.id, {})
-        conteo[tester.id] = conteo.get(tester.id, 0) + 1
-
-    if not canal_logs:
-        return
-
-    colores = {
-        "completado": discord.Color.green(),
-        "afk": discord.Color.orange(),
-        "cancelado": discord.Color.red(),
-    }
-    etiquetas = {
-        "completado": f"✅ Completado (Cooldown {COOLDOWN_DIAS}d)",
-        "afk": f"⏱️ AFK (Cooldown {COOLDOWN_AFK_HORAS}h)",
-        "cancelado": "❌ Cancelado (Sin cooldown)",
-    }
-
-    embed = discord.Embed(
-        title="Registro de Atención",
-        color=colores.get(estado, discord.Color.blue()),
-        timestamp=discord.utils.utcnow(),
-    )
-    embed.add_field(name="Tester", value=tester.mention, inline=True)
-    embed.add_field(name="Jugador", value=f"<@{user_id}>", inline=True)
-    embed.add_field(name="Estado", value=etiquetas.get(estado, estado), inline=True)
-    embed.add_field(name="Nick MC", value=f"`{nick or 'Sin ingresar'}`", inline=True)
-    embed.add_field(name="Región", value=f"`{region or 'N/A'}`", inline=True)
-    embed.add_field(
-        name="Duración", value=formatear_duracion(duracion_seg), inline=True
-    )
-    if tier_info:
-        embed.add_field(name="Tier entregado", value=tier_info, inline=False)
-
-    embed.set_footer(text=f"tester_id:{tester.id}|estado:{estado}")
-    try:
-        await canal_logs.send(embed=embed)
-    except Exception as e:
-        print(f"⚠️ Error al enviar log: {e}")
-
-
-# ---------------- EMBEDS Y PANELES ----------------
-
-def construir_embed_publico(
-    guild: discord.Guild, channel_id: int, cola: dict
-) -> discord.Embed:
-    miembros = [
-        guild.get_member(uid)
-        for uid in cola["usuarios"]
-        if guild.get_member(uid)
-    ]
-    rol_tester = obtener_rol_tester_canal(guild, channel_id)
-    mod_nombre = detectar_modalidad_canal(guild, channel_id)
-    titulo_mod = f" — {mod_nombre}" if mod_nombre else ""
-    linea_rol = f"\n**Testers:** {rol_tester.mention}" if rol_tester else ""
-
-    if cola["abierta"]:
-        embed = discord.Embed(
-            title=f"⚔️ Waitlist Abierta{titulo_mod}",
-            description=f"**{len(miembros)}/{MAX_USUARIOS}** jugadores en espera{linea_rol}",
-            color=discord.Color.purple(),
-        )
-        if miembros:
-            lineas = [f"**{i + 1}.** {u.mention}" for i, u in enumerate(miembros)]
-            embed.add_field(
-                name="Jugadores en cola:", value="\n".join(lineas), inline=False
-            )
-        else:
-            embed.add_field(
-                name="Jugadores en cola:",
-                value="Nadie en espera todavía.",
-                inline=False,
-            )
-    else:
-        embed = discord.Embed(
-            title=f"🔒 Waitlist Cerrada{titulo_mod}",
-            description=(
-                f"La waitlist está cerrada. Espera a que un Tester la abra.{linea_rol}"
-            ),
-            color=discord.Color.red(),
-        )
-    return embed
-
-
-def construir_embed_privado(
-    guild: discord.Guild, info: dict
-) -> discord.Embed:
-    tester_mention = f"<@{info['tester_id']}>"
-    user_mention = f"<@{info['user_id']}>"
-    nick = info.get("nick")
-    region = info.get("region")
-    mod_txt = (
-        detectar_modalidad_canal(guild, info["queue_id"])
-        if info.get("queue_id")
-        else ""
-    )
-
-    estado_datos = (
-        f"**Nick MC:** `{nick}`  |  **Región:** `{region}`"
-        if nick and region
-        else "📝 *Pendiente: el jugador debe pulsar **Ingresar Nick y Región** abajo.*"
-    )
-    linea_mod = f"\n**Modalidad:** `{mod_txt}`" if mod_txt else ""
-
-    embed = discord.Embed(
-        title="⚔️ Canal Privado de Test — PvP Players",
+# ==========================================
+# EMBEDS
+# ==========================================
+def embed_panel_registro() -> discord.Embed:
+    return discord.Embed(
+        title="📝 Registro de Jugadores — PvP Players",
         description=(
-            f"**Tester:** {tester_mention}\n"
-            f"**Jugador:** {user_mention}{linea_mod}\n"
-            f"{estado_datos}\n\n"
-            "🔒 *Canal exclusivo 1 a 1: solo ustedes dos pueden verlo.*\n"
-            "⏰ *Tienes **5 minutos** para completar tus datos y responder antes de cerrar por AFK.*"
+            "Antes de entrar a cualquier **Waitlist**, registra tu **Nick exacto de Minecraft** y tu **Región**.\n\n"
+            "• El bot detecta automáticamente si tu cuenta es **💎 Premium** o **🎮 No-Premium**.\n"
+            "• Si eres **Premium** y te cambias el nick en Minecraft, la página web se actualizará sola sin que tengas que hacer nada.\n"
+            "• Si eres **No-Premium** y cambias de nick o región, vuelve aquí y actualízalo para conservar todos tus tiers sin duplicar tu perfil."
         ),
-        color=discord.Color.purple(),
-    )
-    if nick:
-        embed.set_thumbnail(url=f"https://mc-heads.net/body/{quote(nick)}/128")
-    return embed
-
-
-async def actualizar_panel_publico(
-    guild: discord.Guild, channel_id: int, message=None
-):
-    cola = get_cola(channel_id)
-    embed = construir_embed_publico(guild, channel_id, cola)
-    view = PersistentQueueView()
-
-    if message is not None:
-        cola["panel_message_id"] = message.id
-        try:
-            await message.edit(embed=embed, view=view)
-            return
-        except Exception as e:
-            print(f"⚠️ Error al editar panel público: {e}")
-
-    panel_channel = guild.get_channel(channel_id)
-    panel_msg_id = cola.get("panel_message_id")
-    if panel_channel and panel_msg_id:
-        try:
-            msg = await panel_channel.fetch_message(panel_msg_id)
-            await msg.edit(embed=embed, view=view)
-        except Exception as e:
-            print(f"⚠️ Error al actualizar panel público: {e}")
-
-
-async def crear_canal_testers(guild: discord.Guild, channel_id: int):
-    cola = get_cola(channel_id)
-    rol_tester = obtener_rol_tester_canal(guild, channel_id)
-    if not rol_tester:
-        return
-
-    if cola.get("tester_channel_id"):
-        canal = guild.get_channel(cola["tester_channel_id"])
-        if canal:
-            await actualizar_canal_testers(guild, channel_id)
-            return
-
-    canal_original = guild.get_channel(channel_id)
-    nombre_base = canal_original.name if canal_original else str(channel_id)
-    nombre_limpio = "".join(
-        c for c in nombre_base.lower() if c.isalnum() or c == "-"
-    ).strip("-") or str(channel_id)
-    nombre_canal = f"testers-{nombre_limpio}"[:100]
-
-    canal_existente = discord.utils.get(guild.text_channels, name=nombre_canal)
-    if canal_existente:
-        cola["tester_channel_id"] = canal_existente.id
-        cola["tester_message_id"] = None
-        await actualizar_canal_testers(guild, channel_id)
-        return
-
-    overwrites = {
-        guild.default_role: discord.PermissionOverwrite(view_channel=False),
-        guild.me: discord.PermissionOverwrite(
-            view_channel=True, send_messages=True, manage_channels=True
-        ),
-    }
-    for r in obtener_todos_roles_tester(guild):
-        overwrites[r] = discord.PermissionOverwrite(view_channel=False)
-    overwrites[rol_tester] = discord.PermissionOverwrite(
-        view_channel=True, send_messages=True
+        color=discord.Color.blurple(),
     )
 
-    try:
-        canal = await guild.create_text_channel(
-            name=nombre_canal,
-            category=canal_original.category if canal_original else None,
-            overwrites=overwrites,
-            reason=f"Canal de control exclusivo para {rol_tester.name}",
-        )
-        cola["tester_channel_id"] = canal.id
-        cola["tester_message_id"] = None
-        await actualizar_canal_testers(guild, channel_id)
-    except Exception as e:
-        print(f"❌ Error al crear canal de testers: {e}")
 
-
-async def actualizar_canal_testers(guild: discord.Guild, channel_id: int):
-    cola = get_cola(channel_id)
-    canal_id = cola.get("tester_channel_id")
-    if not canal_id:
-        return
-
-    canal = guild.get_channel(canal_id)
-    if not canal:
-        return
-
-    miembros = []
-    ids_validos = []
-    for uid in cola["usuarios"]:
-        member = guild.get_member(uid)
-        if member:
-            miembros.append(member)
-            ids_validos.append(uid)
-    cola["usuarios"] = ids_validos
-
-    canal_original = guild.get_channel(channel_id)
-    nombre = canal_original.name if canal_original else str(channel_id)
-    rol_tester = obtener_rol_tester_canal(guild, channel_id)
-    texto_rol = f" | Rol: **{rol_tester.name}**" if rol_tester else ""
-
-    embed = discord.Embed(
-        title=f"🛡️ Panel de Testers — #{nombre}",
-        description=f"**{len(miembros)}/{MAX_USUARIOS}** jugadores esperando{texto_rol}",
-        color=discord.Color.blue(),
+def embed_waitlist_cerrada(modo_display: str, rol_tester: discord.Role | None) -> discord.Embed:
+    mencion = rol_tester.mention if rol_tester else "`Sin rol asignado`"
+    return discord.Embed(
+        title=f"🔒 Waitlist Cerrada — {modo_display}",
+        description=f"La waitlist está cerrada. Espera a que un Tester la abra.\n**Testers:** {mencion}",
+        color=discord.Color.red(),
     )
 
-    if miembros:
-        lineas = [f"**{i + 1}.** {u.mention}" for i, u in enumerate(miembros)]
-        embed.add_field(
-            name="Jugadores en espera:", value="\n".join(lineas), inline=False
-        )
-        view = AtenderView(miembros, channel_id)
+
+def embed_waitlist_abierta(
+    modo_display: str,
+    rol_tester: discord.Role | None,
+    cola: list[int],
+) -> discord.Embed:
+    mencion = rol_tester.mention if rol_tester else "`Sin rol asignado`"
+    if cola:
+        lista = "\n".join(f"`{i + 1}.` <@{uid}>" for i, uid in enumerate(cola))
     else:
-        embed.add_field(
-            name="Jugadores en espera:",
-            value="No hay nadie esperando.",
-            inline=False,
-        )
-        view = None
+        lista = "*Cola vacía — pulsa **Unirse a la Waitlist** para entrar.*"
 
-    msg_id = cola.get("tester_message_id")
-    if msg_id:
-        try:
-            msg = await canal.fetch_message(msg_id)
-            await msg.edit(embed=embed, view=view)
-            return
-        except Exception:
-            pass
-
-    try:
-        await canal.purge(limit=10)
-    except Exception:
-        pass
-
-    msg = await canal.send(embed=embed, view=view)
-    cola["tester_message_id"] = msg.id
+    return discord.Embed(
+        title=f"🟢 Waitlist Abierta — {modo_display}",
+        description=(
+            f"**Testers:** {mencion}\n"
+            f"**En cola:** `{len(cola)}`\n\n"
+            f"{lista}"
+        ),
+        color=discord.Color.green(),
+    )
 
 
-async def eliminar_canal_testers(guild: discord.Guild, channel_id: int):
-    cola = get_cola(channel_id)
-    canal_id = cola.get("tester_channel_id")
-    canal = guild.get_channel(canal_id) if canal_id else None
-
-    if not canal:
-        canal_original = guild.get_channel(channel_id)
-        if canal_original:
-            nombre_limpio = "".join(
-                c for c in canal_original.name.lower() if c.isalnum() or c == "-"
-            ).strip("-")
-            nombre_canal = f"testers-{nombre_limpio}"[:100]
-            canal = discord.utils.get(guild.text_channels, name=nombre_canal)
-
-    if canal:
-        try:
-            await canal.delete()
-        except Exception as e:
-            print(f"⚠️ Error al eliminar canal de testers: {e}")
-
-    cola["tester_channel_id"] = None
-    cola["tester_message_id"] = None
+def embed_panel_testers(modo_display: str, cola: list[int]) -> discord.Embed:
+    if cola:
+        lista = "\n".join(f"`{i + 1}.` <@{uid}>" for i, uid in enumerate(cola))
+    else:
+        lista = "*No hay jugadores esperando en la cola.*"
+    return discord.Embed(
+        title=f"⚔️ Panel de Testers — {modo_display}",
+        description=f"Pulsa **Atender** para llamar al siguiente jugador en un canal privado 1 a 1.\n\n**Cola actual ({len(cola)}):**\n{lista}",
+        color=discord.Color.blurple(),
+    )
 
 
-# ---------------- FORMULARIOS (MODALS) ----------------
+async def actualizar_paneles_cola(guild: discord.Guild, waitlist_channel: discord.TextChannel):
+    modo_id, modo_display = detectar_modalidad(waitlist_channel.name)
+    modo_display = modo_display or waitlist_channel.name
+    rol_tester = obtener_rol_tester(guild, waitlist_channel)
+    estado = waitlists_abiertas.get(waitlist_channel.id)
 
-class DatosJugadorModal(discord.ui.Modal, title="Datos para tu Test"):
+    async for msg in waitlist_channel.history(limit=10):
+        if msg.author == bot.user and msg.embeds:
+            if estado is not None:
+                await msg.edit(
+                    embed=embed_waitlist_abierta(modo_display, rol_tester, estado["queue"]),
+                    view=WaitlistView(),
+                )
+            else:
+                await msg.edit(
+                    embed=embed_waitlist_cerrada(modo_display, rol_tester),
+                    view=WaitlistView(),
+                )
+            break
+
+    if estado and estado.get("tester_channel_id"):
+        ch_tester = guild.get_channel(estado["tester_channel_id"])
+        if ch_tester:
+            async for msg in ch_tester.history(limit=10):
+                if msg.author == bot.user and msg.embeds:
+                    await msg.edit(
+                        embed=embed_panel_testers(modo_display, estado["queue"]),
+                        view=TesterQueueView(),
+                    )
+                    break
+
+
+def obtener_datos_test(channel: discord.TextChannel):
+    if channel.id in tests_activos:
+        return tests_activos[channel.id]
+    topic_data = parsear_topic(channel.topic)
+    if "uid" in topic_data and "tid" in topic_data and "mode" in topic_data:
+        info = {
+            "user_id": int(topic_data["uid"]),
+            "tester_id": int(topic_data["tid"]),
+            "mode": topic_data["mode"],
+            "nick": topic_data.get("nick", ""),
+            "region": topic_data.get("region", ""),
+        }
+        tests_activos[channel.id] = info
+        return info
+    return None
+
+
+def tester_tiene_test_activo(guild: discord.Guild, tester_id: int) -> discord.TextChannel | None:
+    for cid, info in list(tests_activos.items()):
+        ch = guild.get_channel(cid)
+        if not ch:
+            tests_activos.pop(cid, None)
+            continue
+        if info["tester_id"] == tester_id:
+            return ch
+    for ch in guild.text_channels:
+        if ch.name.startswith("test-"):
+            t = parsear_topic(ch.topic)
+            if t.get("tid") == str(tester_id):
+                return ch
+    return None
+
+
+def jugador_tiene_test_activo(guild: discord.Guild, user_id: int) -> discord.TextChannel | None:
+    for cid, info in list(tests_activos.items()):
+        ch = guild.get_channel(cid)
+        if not ch:
+            tests_activos.pop(cid, None)
+            continue
+        if info["user_id"] == user_id:
+            return ch
+    for ch in guild.text_channels:
+        if ch.name.startswith("test-"):
+            t = parsear_topic(ch.topic)
+            if t.get("uid") == str(user_id):
+                return ch
+    return None
+
+
+# ==========================================
+# MODALES (REGISTRO Y ENTREGAR TIER)
+# ==========================================
+class RegistroModal(discord.ui.Modal, title="Registro de Minecraft"):
     nick_input = discord.ui.TextInput(
-        label="Nick de Minecraft",
-        placeholder="Ej: spectre_general",
+        label="Nick exacto de Minecraft",
+        placeholder="Ej: Notch (sin espacios)",
         min_length=2,
-        max_length=16,
+        max_length=20,
         required=True,
     )
     region_input = discord.ui.TextInput(
-        label="Región (SA / NA / EU / AS)",
-        placeholder="Ej: NA",
+        label="Región (SA, NA, EU, AS, OC)",
+        placeholder="Ej: SA",
         min_length=2,
         max_length=10,
         required=True,
     )
 
-    def __init__(self, canal: discord.TextChannel, info: dict, panel_message: discord.Message):
-        super().__init__()
-        self.canal = canal
-        self.info = info
-        self.panel_message = panel_message
-        if info.get("nick"):
-            self.nick_input.default = info["nick"]
-        if info.get("region"):
-            self.region_input.default = info["region"]
-
     async def on_submit(self, interaction: discord.Interaction):
-        nick = limpiar_texto_topic(self.nick_input.value)
-        region = limpiar_texto_topic(self.region_input.value).upper()
+        nick = self.nick_input.value.strip()
+        region = self.region_input.value.strip().upper()
 
-        if not nick or not region:
-            await interaction.response.send_message(
-                "❌ Escribe un Nick de Minecraft y una Región válidos.",
-                ephemeral=True,
+        if " " in nick:
+            return await interaction.response.send_message(
+                "❌ El nick de Minecraft no puede llevar espacios.", ephemeral=True
             )
-            return
-
-        self.info["nick"] = nick
-        self.info["region"] = region
-        atenciones_activas[self.canal.id] = self.info
 
         await interaction.response.defer(ephemeral=True)
-
-        # Guardar en el topic del canal para persistencia ante reinicios
-        try:
-            await self.canal.edit(topic=construir_topic(self.info))
-        except Exception as e:
-            print(f"⚠️ No se pudo actualizar el topic del canal: {e}")
-
-        # Actualizar embed de bienvenida con Nick, Región y skin
-        try:
-            nuevo_embed = construir_embed_privado(interaction.guild, self.info)
-            await self.panel_message.edit(embed=nuevo_embed)
-        except Exception as e:
-            print(f"⚠️ No se pudo actualizar el embed privado: {e}")
-
-        await self.canal.send(
-            f"✅ {interaction.user.mention} completó el formulario:\n"
-            f"**Username:** `{nick}`  |  **Region:** `{region}`"
-        )
-        await interaction.followup.send(
-            "✅ Tus datos fueron guardados correctamente.", ephemeral=True
+        ok, mensaje, es_premium, nick_final, mc_uuid = await registrar_o_actualizar_perfil(
+            interaction.user.id, nick, region
         )
 
+        if ok:
+            avatar_ref = mc_uuid if (es_premium and mc_uuid) else nick_final
+            embed = discord.Embed(
+                title="✅ Datos Registrados",
+                description=mensaje,
+                color=discord.Color.teal() if es_premium else discord.Color.green(),
+            )
+            embed.set_thumbnail(url=f"https://mc-heads.net/avatar/{quote(avatar_ref, safe='')}/128")
+            await interaction.followup.send(embed=embed, ephemeral=True)
+        else:
+            await interaction.followup.send(mensaje, ephemeral=True)
 
-class EntregarTierModal(discord.ui.Modal, title="Entregar Tier — PvP Players"):
 
-    def __init__(
-        self, user_id: int, nick: str, region: str, modalidad_default: str = ""
-    ):
+class EntregarTierModal(discord.ui.Modal, title="Entregar Tier"):
+    tier_input = discord.ui.TextInput(
+        label="Tier obtenido (HT1 hasta LT5)",
+        placeholder="Ej: LT3, HT3, HT4...",
+        min_length=3,
+        max_length=4,
+        required=True,
+    )
+    prev_input = discord.ui.TextInput(
+        label="Previous Rank (opcional, vacío = automático)",
+        placeholder="Déjalo vacío para leerlo de la web",
+        required=False,
+        max_length=10,
+    )
+
+    def __init__(self, user_id: int, tester_id: int, gamemode_id: str, nick: str, region: str):
         super().__init__()
         self.user_id = user_id
+        self.tester_id = tester_id
+        self.gamemode_id = gamemode_id
         self.nick = nick
         self.region = region
 
-        self.modalidad_input = discord.ui.TextInput(
-            label="Modalidad",
-            placeholder="Crystal, Sword, NetherPot, UHC, Axe, Pot, SMP, Mace, Spear Mace, DSMP",
-            default=modalidad_default[:30],
-            max_length=30,
-            required=True,
-        )
-        self.tier_nuevo_input = discord.ui.TextInput(
-            label="Tier Obtenido (HT1 a LT5)",
-            placeholder="Ej: HT5, LT4, MT3, HT3, HT1",
-            max_length=10,
-            required=True,
-        )
-        self.tier_anterior_input = discord.ui.TextInput(
-            label="Previous Rank (opcional: vacío = automático)",
-            placeholder="Déjalo vacío para leerlo de la web (o escribe Unranked / LT4)",
-            max_length=20,
-            required=False,
-        )
-
-        self.add_item(self.modalidad_input)
-        self.add_item(self.tier_nuevo_input)
-        self.add_item(self.tier_anterior_input)
-
     async def on_submit(self, interaction: discord.Interaction):
-        guild = interaction.guild
-        tester = interaction.user
-
-        modalidad_raw = self.modalidad_input.value.strip()
-        tier_nuevo = self.tier_nuevo_input.value.strip().upper()
-        tier_ant_manual = (self.tier_anterior_input.value or "").strip()
+        tier_nuevo = self.tier_input.value.strip().upper()
+        tier_ant_manual = self.prev_input.value.strip().upper()
 
         if tier_nuevo not in TIERS_VALIDOS:
-            await interaction.response.send_message(
-                f"❌ Tier inválido: **`{tier_nuevo}`**.\n"
-                "Usa: `HT1`, `MT1`, `LT1` ... hasta `HT5`, `MT5`, `LT5`.",
+            return await interaction.response.send_message(
+                f"❌ Tier inválido (`{tier_nuevo}`). Usa uno entre **HT1** y **LT5** (ej: `LT4`, `HT3`, `MT2`).",
                 ephemeral=True,
             )
-            return
-
-        gamemode_id = resolver_gamemode_id(modalidad_raw)
-        if not gamemode_id:
-            await interaction.response.send_message(
-                f"❌ Modalidad no reconocida: **`{modalidad_raw}`**.\n"
-                "Usa: `Crystal`, `Sword`, `NetherPot`, `UHC`, `Axe`, `Pot`, `SMP`, `Mace`, `Spear Mace` o `DSMP`.",
-                ephemeral=True,
-            )
-            return
-
-        modalidad_nombre = MODOS_SUPABASE[gamemode_id]
-        es_high = tier_nuevo in TIERS_HIGH_RESULTS
 
         await interaction.response.defer(ephemeral=True)
+        guild = interaction.guild
+        gamemode_id = self.gamemode_id
+        nombre_modo = MODOS_SUPABASE.get(gamemode_id, gamemode_id)
 
-        # 1. Consultar rango anterior en Supabase (si el tester lo dejó en automático)
+        # Leer registro actualizado (y si es Premium, consultar Mojang al instante)
+        perfil = await obtener_registro_supabase(self.user_id, refrescar_mojang=True)
+        nick = perfil["username"] if perfil else self.nick
+        region = perfil["region"] if perfil else self.region
+        mc_uuid = perfil.get("mc_uuid") if perfil else None
+        is_premium = bool(perfil.get("is_premium")) if perfil else False
+
+        if not nick or not region:
+            ch_reg = buscar_canal_por_nombre(guild, "registro")
+            mencion_reg = ch_reg.mention if ch_reg else "`#registro`"
+            return await interaction.followup.send(
+                f"⚠️ <@{self.user_id}> no tiene su Nick y Región registrados. Pídele que se registre primero en {mencion_reg}.",
+                ephemeral=True,
+            )
+
+        # 1. Consultar rango anterior en Supabase (por Discord ID / UUID primero)
         if tier_ant_manual:
             prev_rank_legible = formatear_nombre_tier(tier_ant_manual)
         else:
-            prev_code = await obtener_tier_previo_supabase(self.nick, gamemode_id)
+            prev_code = await obtener_tier_previo_supabase(
+                self.user_id, nick, gamemode_id, mc_uuid=mc_uuid
+            )
             prev_rank_legible = formatear_nombre_tier(prev_code)
 
         rank_earned_legible = formatear_nombre_tier(tier_nuevo)
 
         # 2. Guardar o actualizar en Supabase (página web)
         web_ok, msg_web = await guardar_tier_supabase(
-            nick=self.nick,
-            region=self.region,
+            user_id=self.user_id,
+            nick=nick,
+            region=region,
             gamemode_id=gamemode_id,
             tier_code=tier_nuevo,
+            mc_uuid=mc_uuid,
+            is_premium=is_premium,
         )
 
-        # 3. Construir embed estilo MCTIERS (idéntico a la imagen)
-        canal_res = buscar_canal_resultados(guild, es_high=es_high)
-        miembro = guild.get_member(self.user_id)
-        nombre_display = miembro.display_name if miembro else self.nick
-        avatar_url = miembro.display_avatar.url if miembro else None
-        skin_url = f"https://mc-heads.net/body/{quote(self.nick)}/128"
+        # 3. Publicar resultado en results o high-results (HT3+)
+        es_high = tier_nuevo in HIGH_TIERS
+        if es_high:
+            canal_res = buscar_canal_por_nombre(guild, "high-results")
+            if not canal_res:
+                canal_res = buscar_canal_por_nombre(guild, "results", excluir="high")
+        else:
+            canal_res = buscar_canal_por_nombre(guild, "results", excluir="high")
 
-        embed_res = discord.Embed(color=discord.Color.from_rgb(255, 0, 0))
-        embed_res.set_author(
-            name=f"{nombre_display}'s Test Results 🏆",
-            icon_url=avatar_url,
-        )
-        embed_res.set_thumbnail(url=skin_url)
-        embed_res.add_field(name="Tester:", value=tester.mention, inline=False)
-        embed_res.add_field(name="Region:", value=self.region, inline=False)
-        embed_res.add_field(name="Username:", value=self.nick, inline=False)
-        embed_res.add_field(name="Gamemode:", value=modalidad_nombre, inline=False)
-        embed_res.add_field(
-            name="Previous Rank:", value=prev_rank_legible, inline=False
-        )
-        embed_res.add_field(
-            name="Rank Earned:", value=rank_earned_legible, inline=False
-        )
+        msg_discord = ""
+        if not canal_res:
+            msg_discord = "⚠️ No encontré un canal con `results` o `high-results` en el nombre."
+        else:
+            color_embed = discord.Color.gold() if es_high else discord.Color.from_rgb(88, 101, 242)
+            avatar_ref = mc_uuid if (is_premium and mc_uuid) else nick
+            embed_res = discord.Embed(
+                title=f"{nick}'s Test Results 🏆",
+                color=color_embed,
+                timestamp=datetime.now(timezone.utc),
+            )
+            embed_res.set_thumbnail(
+                url=f"https://mc-heads.net/avatar/{quote(avatar_ref, safe='')}/128"
+            )
+            embed_res.add_field(name="Tester:", value=f"<@{self.tester_id}>", inline=False)
+            embed_res.add_field(name="Region:", value=region, inline=False)
+            embed_res.add_field(name="Username:", value=nick, inline=False)
+            embed_res.add_field(name="Gamemode:", value=nombre_modo, inline=False)
+            embed_res.add_field(name="Previous Rank:", value=prev_rank_legible, inline=False)
+            embed_res.add_field(name="Rank Earned:", value=rank_earned_legible, inline=False)
 
-        publicado = False
-        if canal_res:
             try:
-                msg_res = await canal_res.send(
-                    content=miembro.mention if miembro else f"<@{self.user_id}>",
-                    embed=embed_res,
-                )
-                publicado = True
+                msg_pub = await canal_res.send(content=f"<@{self.user_id}>", embed=embed_res)
                 for emoji in REACCIONES_RESULTADO:
                     try:
-                        await msg_res.add_reaction(emoji)
+                        await msg_pub.add_reaction(emoji)
                     except Exception:
-                        break
+                        pass
+                msg_discord = f"✅ Resultado publicado en {canal_res.mention}."
+            except discord.Forbidden:
+                msg_discord = f"⚠️ No tengo permisos para enviar mensajes en {canal_res.mention}."
             except Exception as e:
-                print(f"⚠️ Error al publicar resultado en #{canal_res.name}: {e}")
+                msg_discord = f"⚠️ Error publicando en {canal_res.mention}: `{e}`"
 
-        # 4. Asignar rol de Tier en Discord si existe
-        estado_rol = f"ℹ️ No existe un rol llamado `{tier_nuevo}` en el servidor."
-        if miembro:
-            rol_tier = discord.utils.find(
-                lambda r: r.name.lower() == tier_nuevo.lower(), guild.roles
+        # 4. Asignar rol de Tier si existe en el servidor
+        msg_rol = ""
+        miembro = guild.get_member(self.user_id)
+        rol_tier = discord.utils.find(
+            lambda r: r.name.strip().upper() == tier_nuevo, guild.roles
+        )
+        if not rol_tier:
+            msg_rol = f"ℹ️ No existe un rol llamado `{tier_nuevo}` en el servidor."
+        elif miembro:
+            try:
+                await miembro.add_roles(rol_tier, reason=f"Tier {tier_nuevo} en {nombre_modo}")
+                msg_rol = f"🏅 Rol {rol_tier.mention} asignado."
+            except discord.Forbidden:
+                msg_rol = f"⚠️ No pude asignar {rol_tier.mention} (sube el rol del bot por encima)."
+            except Exception as e:
+                msg_rol = f"⚠️ Error asignando rol: `{e}`"
+
+        # 5. Cooldown de 3 días + Log + Cerrar canal
+        await aplicar_cooldown(guild, self.user_id, gamemode_id, COOLDOWN_NORMAL_HORAS)
+        await enviar_log(
+            guild,
+            f"🏆 Test Finalizado — {nombre_modo}",
+            (
+                f"**Jugador:** <@{self.user_id}> (`{nick}` | `{region}` | {'💎 Premium' if is_premium else '🎮 No-Premium'})\n"
+                f"**Tester:** <@{self.tester_id}>\n"
+                f"**Previous Rank:** {prev_rank_legible}\n"
+                f"**Rank Earned:** **{rank_earned_legible}** (`{tier_nuevo}`)\n"
+                f"**Web:** {'Actualizada' if web_ok else 'Con advertencia'}"
+            ),
+            color=discord.Color.green(),
+        )
+
+        resumen = "\n".join(x for x in (msg_discord, msg_web, msg_rol) if x)
+        await interaction.followup.send(resumen, ephemeral=True)
+
+        canal_test = interaction.channel
+        tests_activos.pop(canal_test.id, None)
+        try:
+            await canal_test.send(
+                f"✅ Test completado para <@{self.user_id}> (**{tier_nuevo}** en **{nombre_modo}**). "
+                f"Este canal se cerrará en 10 segundos."
             )
-            if rol_tier:
-                if (
-                    guild.me.guild_permissions.manage_roles
-                    and rol_tier.position < guild.me.top_role.position
-                ):
-                    try:
-                        await miembro.add_roles(
-                            rol_tier,
-                            reason=f"Tier {tier_nuevo} entregado por {tester.name}",
-                        )
-                        estado_rol = f"✅ Rol {rol_tier.mention} asignado."
-                    except Exception as e:
-                        estado_rol = f"⚠️ No se pudo dar el rol: {e}"
-                else:
-                    estado_rol = (
-                        f"⚠️ El bot necesita **Gestionar roles** y estar encima de `{rol_tier.name}`."
-                    )
-
-        resumen_tier = f"{modalidad_nombre}: `{prev_rank_legible}` → **`{rank_earned_legible}`** ({tier_nuevo})"
-        info_activa = atenciones_activas.get(interaction.channel.id)
-        if info_activa:
-            info_activa["tier_entregado"] = resumen_tier
-
-        estado_web_chat = " *(actualizado en la web)*" if web_ok else ""
-        await interaction.channel.send(
-            f"🏆 **Tier entregado:** {resumen_tier} para **`{self.nick}`**{estado_web_chat}.\n"
-            "Cuando terminen, presiona **Cerrar Atención**."
-        )
-
-        aviso_pub = (
-            f"✅ Resultado publicado en {canal_res.mention}."
-            if publicado
-            else "⚠️ No encontré un canal con `results` o `high-results` en el nombre."
-        )
-        await interaction.followup.send(
-            f"{aviso_pub}\n{msg_web}\n{estado_rol}", ephemeral=True
-        )
+            await asyncio.sleep(10)
+            await canal_test.delete(reason="Test finalizado")
+        except Exception:
+            pass
 
 
-# ---------------- VISTAS Y BOTONES ----------------
-
-class PersistentQueueView(discord.ui.View):
-
+# ==========================================
+# VISTAS PERSISTENTES (BOTONES)
+# ==========================================
+class RegistroView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
 
     @discord.ui.button(
-        label="Abrir Queue",
-        style=discord.ButtonStyle.secondary,
-        custom_id="pvp_abrir",
-    )
-    async def abrir_queue(
-        self, interaction: discord.Interaction, button: discord.ui.Button
-    ):
-        channel_id = interaction.channel.id
-        rol_req = obtener_rol_tester_canal(interaction.guild, channel_id)
-        if not rol_req:
-            await interaction.response.send_message(
-                "❌ Este canal no tiene un rol de Tester asignado. "
-                "Un admin debe usar `!settester @RolTester`.",
-                ephemeral=True,
-            )
-            return
-        if rol_req not in interaction.user.roles:
-            await interaction.response.send_message(
-                f"❌ Solo usuarios con el rol **{rol_req.name}** pueden abrir esta waitlist.",
-                ephemeral=True,
-            )
-            return
-
-        cola = get_cola(channel_id)
-        cola["abierta"] = True
-        cola["usuarios"] = []
-        cola["panel_message_id"] = interaction.message.id
-
-        await interaction.response.defer(ephemeral=True)
-        await actualizar_panel_publico(
-            interaction.guild, channel_id, interaction.message
-        )
-        await crear_canal_testers(interaction.guild, channel_id)
-        await interaction.followup.send("✅ Waitlist abierta.", ephemeral=True)
-
-    @discord.ui.button(
-        label="Cerrar Queue",
-        style=discord.ButtonStyle.secondary,
-        custom_id="pvp_cerrar",
-    )
-    async def cerrar_queue(
-        self, interaction: discord.Interaction, button: discord.ui.Button
-    ):
-        channel_id = interaction.channel.id
-        rol_req = obtener_rol_tester_canal(interaction.guild, channel_id)
-        es_admin = interaction.user.guild_permissions.administrator
-        if not es_admin and (not rol_req or rol_req not in interaction.user.roles):
-            nombre = rol_req.name if rol_req else "Tester asignado"
-            await interaction.response.send_message(
-                f"❌ Solo **{nombre}** puede cerrar esta waitlist.",
-                ephemeral=True,
-            )
-            return
-
-        cola = get_cola(channel_id)
-        cola["abierta"] = False
-        cola["usuarios"] = []
-        cola["panel_message_id"] = interaction.message.id
-
-        await interaction.response.defer(ephemeral=True)
-        await actualizar_panel_publico(
-            interaction.guild, channel_id, interaction.message
-        )
-        await eliminar_canal_testers(interaction.guild, channel_id)
-        await interaction.followup.send("✅ Waitlist cerrada.", ephemeral=True)
-
-    @discord.ui.button(
-        label="Unirse a la Waitlist",
+        label="📝 Registrarse / Cambiar Nick",
         style=discord.ButtonStyle.success,
-        custom_id="pvp_unirse",
+        custom_id="reg_abrir_modal",
     )
-    async def unirse_waitlist(
-        self, interaction: discord.Interaction, button: discord.ui.Button
-    ):
-        channel_id = interaction.channel.id
-        cola = get_cola(channel_id)
-        cola["panel_message_id"] = interaction.message.id
-        user = interaction.user
+    async def abrir_registro(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(RegistroModal())
 
-        if not cola["abierta"]:
-            await interaction.response.send_message(
-                "❌ La waitlist está cerrada.", ephemeral=True
-            )
-            return
-
-        for ch_id, info in list(atenciones_activas.items()):
-            if info["user_id"] == user.id:
-                canal_activo = interaction.guild.get_channel(ch_id)
-                if canal_activo:
-                    await interaction.response.send_message(
-                        f"⚠️ Ya tienes una atención abierta en {canal_activo.mention}.",
-                        ephemeral=True,
-                    )
-                    return
-                else:
-                    atenciones_activas.pop(ch_id, None)
-
-        expira = obtener_cooldown_activo(channel_id, user.id)
-        if expira:
-            await interaction.response.send_message(
-                "⏳ Tienes un cooldown activo de 3 días en esta modalidad.\n"
-                f"Podrás volver a entrar **<t:{expira}:R>** (<t:{expira}:f>).",
+    @discord.ui.button(
+        label="👤 Ver mis datos",
+        style=discord.ButtonStyle.secondary,
+        custom_id="reg_ver_perfil",
+    )
+    async def ver_perfil(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer(ephemeral=True)
+        perfil = await obtener_registro_supabase(interaction.user.id, refrescar_mojang=True)
+        if not perfil:
+            return await interaction.followup.send(
+                "ℹ️ Todavía no te has registrado. Pulsa **📝 Registrarse / Cambiar Nick**.",
                 ephemeral=True,
             )
-            return
+        nick = perfil["username"]
+        region = perfil["region"]
+        es_prem = bool(perfil.get("is_premium"))
+        tipo = "💎 Premium (Auto-Sync activo)" if es_prem else "🎮 No-Premium"
+        avatar_ref = perfil["mc_uuid"] if (es_prem and perfil.get("mc_uuid")) else nick
 
-        if user.id in cola["usuarios"]:
-            await interaction.response.send_message(
-                "✅ Ya estás en la waitlist.", ephemeral=True
+        embed = discord.Embed(
+            title="👤 Tu Registro Actual",
+            description=f"**Nick de Minecraft:** `{nick}`\n**Región:** `{region}`\n**Cuenta:** {tipo}",
+            color=discord.Color.teal() if es_prem else discord.Color.blurple(),
+        )
+        embed.set_thumbnail(url=f"https://mc-heads.net/avatar/{quote(avatar_ref, safe='')}/128")
+        await interaction.followup.send(embed=embed, ephemeral=True)
+
+
+class WaitlistView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Abrir Queue", style=discord.ButtonStyle.secondary, custom_id="wl_abrir")
+    async def abrir_queue(self, interaction: discord.Interaction, button: discord.ui.Button):
+        canal = interaction.channel
+        guild = interaction.guild
+        if not es_tester_de_canal(interaction.user, canal.id):
+            return await interaction.response.send_message(
+                "❌ Solo los Testers de esta modalidad pueden abrir la queue.", ephemeral=True
             )
-            return
 
-        if len(cola["usuarios"]) >= MAX_USUARIOS:
-            await interaction.response.send_message(
-                f"❌ Waitlist llena (máx {MAX_USUARIOS}).", ephemeral=True
+        modo_id, modo_display = detectar_modalidad(canal.name)
+        if not modo_id:
+            return await interaction.response.send_message(
+                "❌ No detecté la modalidad en el nombre de este canal.", ephemeral=True
             )
-            return
 
-        cola["usuarios"].append(user.id)
-        posicion = len(cola["usuarios"])
+        if canal.id in waitlists_abiertas:
+            return await interaction.response.send_message(
+                "ℹ️ Esta waitlist ya está abierta.", ephemeral=True
+            )
 
         await interaction.response.defer(ephemeral=True)
-        await actualizar_panel_publico(
-            interaction.guild, channel_id, interaction.message
+        rol_tester = obtener_rol_tester(guild, canal)
+
+        nombre_ch_testers = f"testers-{modo_id}"
+        overwrites = {
+            guild.default_role: discord.PermissionOverwrite(view_channel=False),
+            guild.me: discord.PermissionOverwrite(
+                view_channel=True, send_messages=True, manage_channels=True, embed_links=True
+            ),
+            interaction.user: discord.PermissionOverwrite(view_channel=True, send_messages=True),
+        }
+        if rol_tester:
+            overwrites[rol_tester] = discord.PermissionOverwrite(
+                view_channel=True, send_messages=True, read_message_history=True
+            )
+
+        ch_testers = discord.utils.get(guild.text_channels, name=nombre_ch_testers)
+        if not ch_testers:
+            try:
+                ch_testers = await guild.create_text_channel(
+                    name=nombre_ch_testers,
+                    category=canal.category,
+                    overwrites=overwrites,
+                    topic=f"waitlist_id={canal.id}|mode={modo_id}",
+                    reason=f"Queue abierta por {interaction.user}",
+                )
+            except discord.Forbidden:
+                return await interaction.followup.send(
+                    "❌ No tengo permiso de **Gestionar canales** para crear el canal de testers.",
+                    ephemeral=True,
+                )
+        else:
+            try:
+                await ch_testers.edit(topic=f"waitlist_id={canal.id}|mode={modo_id}")
+            except Exception:
+                pass
+
+        waitlists_abiertas[canal.id] = {
+            "queue": [],
+            "tester_channel_id": ch_testers.id,
+        }
+        tester_a_waitlist[ch_testers.id] = canal.id
+
+        await ch_testers.send(
+            content=rol_tester.mention if rol_tester else interaction.user.mention,
+            embed=embed_panel_testers(modo_display, []),
+            view=TesterQueueView(),
         )
-        await actualizar_canal_testers(interaction.guild, channel_id)
+        await actualizar_paneles_cola(guild, canal)
         await interaction.followup.send(
-            f"✅ Te uniste a la waitlist en la posición **#{posicion}**.\n"
-            "Cuando un Tester te atienda, se abrirá tu canal privado para ingresar tu Nick y Región.",
+            f"✅ Queue de **{modo_display}** abierta. Panel de testers en {ch_testers.mention}.",
             ephemeral=True,
         )
 
-    @discord.ui.button(
-        label="Salir",
-        style=discord.ButtonStyle.danger,
-        custom_id="pvp_salir",
-    )
-    async def salir_waitlist(
-        self, interaction: discord.Interaction, button: discord.ui.Button
-    ):
-        channel_id = interaction.channel.id
-        cola = get_cola(channel_id)
-        cola["panel_message_id"] = interaction.message.id
+    @discord.ui.button(label="Cerrar Queue", style=discord.ButtonStyle.secondary, custom_id="wl_cerrar")
+    async def cerrar_queue(self, interaction: discord.Interaction, button: discord.ui.Button):
+        canal = interaction.channel
+        guild = interaction.guild
+        if not es_tester_de_canal(interaction.user, canal.id):
+            return await interaction.response.send_message(
+                "❌ Solo los Testers de esta modalidad pueden cerrar la queue.", ephemeral=True
+            )
+
+        estado = waitlists_abiertas.pop(canal.id, None)
+        if not estado:
+            return await interaction.response.send_message(
+                "ℹ️ Esta waitlist ya estaba cerrada.", ephemeral=True
+            )
+
+        await interaction.response.defer(ephemeral=True)
+        ch_tester_id = estado.get("tester_channel_id")
+        if ch_tester_id:
+            tester_a_waitlist.pop(ch_tester_id, None)
+            ch_tester = guild.get_channel(ch_tester_id)
+            if ch_tester:
+                try:
+                    await ch_tester.delete(reason=f"Queue cerrada por {interaction.user}")
+                except Exception:
+                    pass
+
+        await actualizar_paneles_cola(guild, canal)
+        await interaction.followup.send("🔒 Queue cerrada correctamente.", ephemeral=True)
+
+    @discord.ui.button(label="Unirse a la Waitlist", style=discord.ButtonStyle.success, custom_id="wl_unirse")
+    async def unirse(self, interaction: discord.Interaction, button: discord.ui.Button):
+        canal = interaction.channel
+        guild = interaction.guild
         user = interaction.user
 
-        if user.id not in cola["usuarios"]:
-            await interaction.response.send_message(
-                "❌ No estás en la waitlist.", ephemeral=True
+        estado = waitlists_abiertas.get(canal.id)
+        if estado is None:
+            return await interaction.response.send_message(
+                "🔒 La waitlist está cerrada en este momento.", ephemeral=True
             )
-            return
 
-        cola["usuarios"].remove(user.id)
+        modo_id, modo_display = detectar_modalidad(canal.name)
+        if user.id in estado["queue"]:
+            pos = estado["queue"].index(user.id) + 1
+            return await interaction.response.send_message(
+                f"ℹ️ Ya estás en la cola (posición **#{pos}**).", ephemeral=True
+            )
+
+        canal_activo = jugador_tiene_test_activo(guild, user.id)
+        if canal_activo:
+            return await interaction.response.send_message(
+                f"⚠️ Ya tienes un test activo en {canal_activo.mention}.", ephemeral=True
+            )
+
+        if modo_id:
+            fin_cd = obtener_cooldown(user.id, modo_id)
+            if fin_cd:
+                ts = int(fin_cd.timestamp())
+                return await interaction.response.send_message(
+                    f"⏳ Estás en cooldown para **{modo_display}**. Podrás volver a entrar <t:{ts}:R> (<t:{ts}:f>).",
+                    ephemeral=True,
+                )
+
+        # Verificar registro (y refrescar nick en vivo si es Premium)
         await interaction.response.defer(ephemeral=True)
-        await actualizar_panel_publico(
-            interaction.guild, channel_id, interaction.message
+        perfil = await obtener_registro_supabase(user.id, refrescar_mojang=True)
+        if not perfil:
+            ch_reg = buscar_canal_por_nombre(guild, "registro")
+            mencion_reg = ch_reg.mention if ch_reg else "`#registro`"
+            return await interaction.followup.send(
+                f"⚠️ Primero debes registrar tu **Nick de Minecraft** y **Región** en {mencion_reg} antes de unirte a una waitlist.",
+                ephemeral=True,
+            )
+
+        estado_actual = waitlists_abiertas.get(canal.id)
+        if estado_actual is None:
+            return await interaction.followup.send(
+                "🔒 La waitlist se acaba de cerrar.", ephemeral=True
+            )
+        if user.id in estado_actual["queue"]:
+            pos = estado_actual["queue"].index(user.id) + 1
+            return await interaction.followup.send(
+                f"ℹ️ Ya estás en la cola (posición **#{pos}**).", ephemeral=True
+            )
+
+        estado_actual["queue"].append(user.id)
+        pos = len(estado_actual["queue"])
+        await interaction.followup.send(
+            f"✅ Te uniste a la waitlist de **{modo_display}** como **`{perfil['username']}`** (`{perfil['region']}`) — posición **#{pos}**.",
+            ephemeral=True,
         )
-        await actualizar_canal_testers(interaction.guild, channel_id)
-        await interaction.followup.send("✅ Saliste de la waitlist.", ephemeral=True)
+        await actualizar_paneles_cola(guild, canal)
 
+    @discord.ui.button(label="Salir", style=discord.ButtonStyle.danger, custom_id="wl_salir")
+    async def salir(self, interaction: discord.Interaction, button: discord.ui.Button):
+        canal = interaction.channel
+        guild = interaction.guild
+        estado = waitlists_abiertas.get(canal.id)
 
-class AtenderButton(discord.ui.Button):
+        if not estado or interaction.user.id not in estado["queue"]:
+            return await interaction.response.send_message(
+                "ℹ️ No estás en esta waitlist.", ephemeral=True
+            )
 
-    def __init__(self, user: discord.Member, channel_id: int):
-        super().__init__(
-            label=f"Atender a {user.display_name[:15]}",
-            style=discord.ButtonStyle.primary,
-            custom_id=f"pvp_atender_{channel_id}_{user.id}",
+        estado["queue"].remove(interaction.user.id)
+        await interaction.response.send_message(
+            "👋 Saliste de la waitlist.", ephemeral=True
         )
-        self.channel_id = channel_id
-        self.user_id = user.id
+        await actualizar_paneles_cola(guild, canal)
 
-    async def callback(self, interaction: discord.Interaction):
+
+class TesterQueueView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Atender", style=discord.ButtonStyle.success, emoji="⚔️", custom_id="tester_atender")
+    async def atender(self, interaction: discord.Interaction, button: discord.ui.Button):
         guild = interaction.guild
         tester = interaction.user
 
-        rol_req = obtener_rol_tester_canal(guild, self.channel_id)
-        if not rol_req or rol_req not in tester.roles:
-            nombre = rol_req.name if rol_req else "Tester asignado"
-            await interaction.response.send_message(
-                f"❌ Solo usuarios con el rol **{nombre}** pueden atender esta waitlist.",
+        wl_id = tester_a_waitlist.get(interaction.channel.id)
+        if not wl_id:
+            topic = parsear_topic(interaction.channel.topic)
+            if "waitlist_id" in topic:
+                wl_id = int(topic["waitlist_id"])
+                tester_a_waitlist[interaction.channel.id] = wl_id
+
+        if not wl_id or wl_id not in waitlists_abiertas:
+            return await interaction.response.send_message(
+                "❌ Esta queue no está activa. Ábrela de nuevo desde el canal de waitlist.",
                 ephemeral=True,
             )
-            return
 
-        if tester.id == self.user_id:
-            await interaction.response.send_message(
-                "❌ No puedes atenderte a ti mismo. Deja que otro tester te evalúe.",
+        if not es_tester_de_canal(tester, wl_id):
+            return await interaction.response.send_message(
+                "❌ No tienes permiso de Tester para esta modalidad.", ephemeral=True
+            )
+
+        test_previo = tester_tiene_test_activo(guild, tester.id)
+        if test_previo:
+            return await interaction.response.send_message(
+                f"⚠️ Ya estás atendiendo un test en {test_previo.mention}. Termina o cancélalo antes de tomar otro.",
                 ephemeral=True,
             )
-            return
 
-        if LIMITAR_TESTER_A_UNO and tester.id in testers_ocupados:
-            ch_ocupado = guild.get_channel(testers_ocupados[tester.id])
-            if ch_ocupado:
-                await interaction.response.send_message(
-                    f"⚠️ Ya estás atendiendo en {ch_ocupado.mention}. "
-                    "Ciérralo antes de tomar a otro jugador.",
-                    ephemeral=True,
-                )
-                return
-            else:
-                testers_ocupados.pop(tester.id, None)
-
-        cola = get_cola(self.channel_id)
-        if self.user_id not in cola["usuarios"]:
-            await interaction.response.send_message(
-                "⚠️ Este jugador ya fue atendido o salió de la waitlist.",
-                ephemeral=True,
+        estado = waitlists_abiertas[wl_id]
+        if not estado["queue"]:
+            return await interaction.response.send_message(
+                "ℹ️ No hay jugadores esperando en la cola.", ephemeral=True
             )
-            await actualizar_canal_testers(guild, self.channel_id)
-            return
 
-        cola["usuarios"].remove(self.user_id)
         await interaction.response.defer(ephemeral=True)
+        wl_channel = guild.get_channel(wl_id)
+        modo_id, modo_display = detectar_modalidad(wl_channel.name) if wl_channel else ("test", "Test")
 
-        usuario = guild.get_member(self.user_id)
-        if not usuario:
-            await actualizar_panel_publico(guild, self.channel_id)
-            await actualizar_canal_testers(guild, self.channel_id)
-            await interaction.followup.send(
-                "❌ El usuario salió del servidor. Se limpió de la cola.",
-                ephemeral=True,
+        jugador = None
+        while estado["queue"]:
+            uid = estado["queue"].pop(0)
+            miembro = guild.get_member(uid)
+            if miembro:
+                jugador = miembro
+                break
+
+        if not jugador:
+            if wl_channel:
+                await actualizar_paneles_cola(guild, wl_channel)
+            return await interaction.followup.send(
+                "ℹ️ Los usuarios en cola ya no estaban en el servidor.", ephemeral=True
             )
-            return
 
-        inicio = int(time.time())
+        # Cargar datos registrados (con chequeo en vivo si es Premium)
+        perfil = await obtener_registro_supabase(jugador.id, refrescar_mojang=True)
+        nick = perfil["username"] if perfil else ""
+        region = perfil["region"] if perfil else ""
+        es_prem = bool(perfil.get("is_premium")) if perfil else False
+        avatar_ref = (perfil["mc_uuid"] if (es_prem and perfil.get("mc_uuid")) else nick) if perfil else ""
 
-        # Privacidad 1 a 1 estricta: bloquea @everyone y TODOS los roles de Tester
+        nombre_limpio = "".join(c for c in jugador.name.lower() if c.isalnum())[:12] or "player"
         overwrites = {
-            guild.default_role: discord.PermissionOverwrite(
-                view_channel=False, send_messages=False
-            ),
+            guild.default_role: discord.PermissionOverwrite(view_channel=False),
             guild.me: discord.PermissionOverwrite(
                 view_channel=True,
                 send_messages=True,
                 manage_channels=True,
+                embed_links=True,
                 read_message_history=True,
             ),
+            tester: discord.PermissionOverwrite(
+                view_channel=True, send_messages=True, read_message_history=True
+            ),
+            jugador: discord.PermissionOverwrite(
+                view_channel=True, send_messages=True, read_message_history=True
+            ),
         }
-        for r in obtener_todos_roles_tester(guild):
-            overwrites[r] = discord.PermissionOverwrite(
-                view_channel=False, send_messages=False
-            )
-        overwrites[rol_req] = discord.PermissionOverwrite(
-            view_channel=False, send_messages=False
-        )
-        overwrites[tester] = discord.PermissionOverwrite(
-            view_channel=True, send_messages=True, read_message_history=True
-        )
-        overwrites[usuario] = discord.PermissionOverwrite(
-            view_channel=True, send_messages=True, read_message_history=True
-        )
-
-        categoria = await obtener_o_crear_categoria(guild, CATEGORIA_ATENCIONES)
 
         try:
-            nombre_seguro = "".join(
-                c for c in usuario.name.lower() if c.isalnum() or c == "-"
-            )[:15] or str(usuario.id)
-
-            info = {
-                "user_id": usuario.id,
-                "queue_id": self.channel_id,
-                "tester_id": tester.id,
-                "nick": "",
-                "region": "",
-                "start": inicio,
-                "tier_entregado": None,
-                "welcome_msg_id": None,
-            }
-
-            canal = await guild.create_text_channel(
-                name=f"test-{nombre_seguro}",
-                category=categoria,
+            ch_test = await guild.create_text_channel(
+                name=f"test-{modo_id}-{nombre_limpio}",
+                category=wl_channel.category if wl_channel else interaction.channel.category,
                 overwrites=overwrites,
-                topic=construir_topic(info),
-                reason=f"Test privado 1 a 1: {tester.name} atendiendo a {usuario.name}",
+                topic=construir_topic({
+                    "uid": jugador.id,
+                    "tid": tester.id,
+                    "mode": modo_id,
+                    "nick": nick,
+                    "region": region,
+                }),
+                reason=f"Test 1 a 1 ({modo_display}) entre {tester} y {jugador}",
             )
-
-            atenciones_activas[canal.id] = info
-            testers_ocupados[tester.id] = canal.id
-
-            await registrar_cooldown(
-                guild, self.channel_id, usuario.id, COOLDOWN_SEGUNDOS
-            )
-
-            embed = construir_embed_privado(guild, info)
-            msg_bienvenida = await canal.send(
-                content=f"{usuario.mention} {tester.mention}",
-                embed=embed,
-                view=AtencionControlView(),
-            )
-            info["welcome_msg_id"] = msg_bienvenida.id
-
-            dm_ok = True
-            try:
-                await usuario.send(
-                    f"⚔️ **¡Es tu turno en {guild.name}!**\n"
-                    f"El tester **{tester.display_name}** ya abrió tu canal privado: {canal.mention}\n"
-                    "Entra y pulsa **Ingresar Nick y Región** (tienes 5 minutos)."
-                )
-            except Exception:
-                dm_ok = False
-
-            await actualizar_panel_publico(guild, self.channel_id)
-            await actualizar_canal_testers(guild, self.channel_id)
-
-            aviso_dm = (
-                "📩 Aviso enviado por MD."
-                if dm_ok
-                else "ℹ️ El jugador tiene los MD cerrados (ya fue mencionado en el canal)."
-            )
-            await interaction.followup.send(
-                f"✅ Canal 1 a 1 creado: {canal.mention}\n{aviso_dm}",
+        except discord.Forbidden:
+            estado["queue"].insert(0, jugador.id)
+            return await interaction.followup.send(
+                "❌ No tengo permiso de **Gestionar canales** para crear la sala privada.",
                 ephemeral=True,
             )
 
-        except Exception as e:
-            if self.user_id not in cola["usuarios"]:
-                cola["usuarios"].insert(0, self.user_id)
-            print(f"❌ Error al crear canal privado: {e}")
-            await interaction.followup.send(
-                f"❌ Error al crear canal: {e}", ephemeral=True
+        tests_activos[ch_test.id] = {
+            "user_id": jugador.id,
+            "tester_id": tester.id,
+            "mode": modo_id,
+            "nick": nick,
+            "region": region,
+        }
+
+        badge = "💎 Premium" if es_prem else "🎮 No-Premium"
+        datos_txt = (
+            f"**Nick de Minecraft:** `{nick}` ({badge})\n**Región:** `{region}`"
+            if nick
+            else "⚠️ *Sin registro detectado (pide al jugador registrarse en `#registro`).*"
+        )
+        embed_inicio = discord.Embed(
+            title=f"⚔️ Test de {modo_display}",
+            description=(
+                f"**Jugador:** {jugador.mention}\n"
+                f"**Tester:** {tester.mention}\n"
+                f"{datos_txt}\n\n"
+                f"Cuando termine el combate, el tester usará **🏆 Entregar Tier**."
+            ),
+            color=discord.Color.blurple(),
+        )
+        if avatar_ref:
+            embed_inicio.set_thumbnail(
+                url=f"https://mc-heads.net/avatar/{quote(avatar_ref, safe='')}/128"
             )
 
+        await ch_test.send(
+            content=f"{tester.mention} {jugador.mention}",
+            embed=embed_inicio,
+            view=TestChannelView(),
+        )
 
-class AtenderView(discord.ui.View):
+        if wl_channel:
+            await actualizar_paneles_cola(guild, wl_channel)
 
-    def __init__(self, usuarios, channel_id: int):
-        super().__init__(timeout=None)
-        for u in usuarios:
-            self.add_item(AtenderButton(u, channel_id))
+        await interaction.followup.send(
+            f"✅ Canal privado creado: {ch_test.mention}", ephemeral=True
+        )
 
 
-class AtencionControlView(discord.ui.View):
-
+class TestChannelView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
 
-    def _obtener_info_canal(self, canal: discord.TextChannel) -> dict:
-        if canal.id in atenciones_activas:
-            return atenciones_activas[canal.id]
-        parsed = parsear_topic(canal.topic)
-        info = {
-            "tester_id": int(parsed["tester"]) if "tester" in parsed else None,
-            "user_id": int(parsed["user"]) if "user" in parsed else None,
-            "queue_id": int(parsed["queue"]) if "queue" in parsed else None,
-            "nick": parsed.get("nick", ""),
-            "region": parsed.get("region", ""),
-            "start": int(parsed.get("start", time.time())),
-            "tier_entregado": None,
-            "welcome_msg_id": None,
-        }
-        atenciones_activas[canal.id] = info
-        return info
-
-    def _verificar_permiso_tester(
-        self, interaction: discord.Interaction, info: dict
-    ):
-        if interaction.user.guild_permissions.administrator:
-            return None
-        if info.get("tester_id") and interaction.user.id == info["tester_id"]:
-            return None
-        return "❌ Solo el Tester que abrió este canal (o un Admin) puede usar estos controles."
-
-    async def _finalizar_canal(
-        self,
-        interaction: discord.Interaction,
-        estado: str,
-        mensaje_cierre: str,
-    ):
-        canal = interaction.channel
-        info = self._obtener_info_canal(canal)
-
-        error = self._verificar_permiso_tester(interaction, info)
-        if error:
-            await interaction.response.send_message(error, ephemeral=True)
-            return
-
-        await interaction.response.defer(ephemeral=True)
-
-        user_id = info.get("user_id")
-        queue_id = info.get("queue_id")
-        tester_id = info.get("tester_id")
-
-        if user_id and queue_id:
-            if estado == "cancelado":
-                await borrar_cooldown(interaction.guild, queue_id, user_id)
-            elif estado == "afk":
-                await registrar_cooldown(
-                    interaction.guild,
-                    queue_id,
-                    user_id,
-                    COOLDOWN_AFK_SEGUNDOS,
-                )
-
-        duracion = int(time.time()) - int(info.get("start", time.time()))
-        if user_id:
-            await registrar_log_test(
-                guild=interaction.guild,
-                tester=interaction.user,
-                user_id=user_id,
-                nick=info.get("nick", ""),
-                region=info.get("region", ""),
-                estado=estado,
-                duracion_seg=duracion,
-                tier_info=info.get("tier_entregado"),
+    @discord.ui.button(label="🏆 Entregar Tier", style=discord.ButtonStyle.success, custom_id="test_entregar")
+    async def entregar_tier(self, interaction: discord.Interaction, button: discord.ui.Button):
+        info = obtener_datos_test(interaction.channel)
+        if not info:
+            return await interaction.response.send_message(
+                "❌ No encontré información de este test.", ephemeral=True
             )
-
-        atenciones_activas.pop(canal.id, None)
-        if tester_id and testers_ocupados.get(tester_id) == canal.id:
-            testers_ocupados.pop(tester_id, None)
-
-        await canal.send(mensaje_cierre)
-        await asyncio.sleep(2)
-        await canal.delete(reason=f"Atención cerrada ({estado})")
-
-    # Fila 0: Botón para el JUGADOR (abre el formulario de Nick y Región)
-    @discord.ui.button(
-        label="Ingresar Nick y Región",
-        emoji="📝",
-        style=discord.ButtonStyle.success,
-        custom_id="pvp_datos_jugador",
-        row=0,
-    )
-    async def ingresar_datos(
-        self, interaction: discord.Interaction, button: discord.ui.Button
-    ):
-        info = self._obtener_info_canal(interaction.channel)
-        es_admin = interaction.user.guild_permissions.administrator
-        if not es_admin and interaction.user.id != info.get("user_id"):
-            await interaction.response.send_message(
-                "❌ Este formulario es solo para el jugador que será testeado.",
+        if interaction.user.id != info["tester_id"] and not es_staff(interaction.user):
+            return await interaction.response.send_message(
+                "❌ Solo el Tester asignado a este canal puede entregar el tier.",
                 ephemeral=True,
             )
-            return
-
-        await interaction.response.send_modal(
-            DatosJugadorModal(interaction.channel, info, interaction.message)
-        )
-
-    # Fila 1: Controles exclusivos del TESTER
-    @discord.ui.button(
-        label="Entregar Tier",
-        emoji="🏆",
-        style=discord.ButtonStyle.primary,
-        custom_id="pvp_entregar_tier",
-        row=1,
-    )
-    async def entregar_tier(
-        self, interaction: discord.Interaction, button: discord.ui.Button
-    ):
-        info = self._obtener_info_canal(interaction.channel)
-        error = self._verificar_permiso_tester(interaction, info)
-        if error:
-            await interaction.response.send_message(error, ephemeral=True)
-            return
-        if not info.get("user_id"):
-            await interaction.response.send_message(
-                "❌ No se encontraron los datos del canal.", ephemeral=True
-            )
-            return
-        if not info.get("nick") or not info.get("region"):
-            await interaction.response.send_message(
-                "⚠️ El jugador todavía no completó su formulario.\n"
-                "Pídele que pulse el botón verde **📝 Ingresar Nick y Región** primero.",
-                ephemeral=True,
-            )
-            return
-
-        modalidad_auto = (
-            detectar_modalidad_canal(interaction.guild, info["queue_id"])
-            if info.get("queue_id")
-            else ""
-        )
 
         await interaction.response.send_modal(
             EntregarTierModal(
                 user_id=info["user_id"],
-                nick=info["nick"],
-                region=info["region"],
-                modalidad_default=modalidad_auto,
+                tester_id=info["tester_id"],
+                gamemode_id=info["mode"],
+                nick=info.get("nick", ""),
+                region=info.get("region", ""),
             )
         )
 
-    @discord.ui.button(
-        label="Cerrar Atención",
-        emoji="✅",
-        style=discord.ButtonStyle.secondary,
-        custom_id="pvp_cerrar_ok",
-        row=1,
+    @discord.ui.button(label="⏰ AFK (6h)", style=discord.ButtonStyle.secondary, custom_id="test_afk")
+    async def marcar_afk(self, interaction: discord.Interaction, button: discord.ui.Button):
+        info = obtener_datos_test(interaction.channel)
+        if not info:
+            return await interaction.response.send_message(
+                "❌ No encontré información de este test.", ephemeral=True
+            )
+        if interaction.user.id != info["tester_id"] and not es_staff(interaction.user):
+            return await interaction.response.send_message(
+                "❌ Solo el Tester asignado puede marcar AFK.", ephemeral=True
+            )
+
+        await interaction.response.defer(ephemeral=True)
+        guild = interaction.guild
+        nombre_modo = MODOS_SUPABASE.get(info["mode"], info["mode"])
+        await aplicar_cooldown(guild, info["user_id"], info["mode"], COOLDOWN_AFK_HORAS)
+        await enviar_log(
+            guild,
+            f"⏰ Test Cerrado por AFK — {nombre_modo}",
+            f"**Jugador:** <@{info['user_id']}>\n**Tester:** <@{info['tester_id']}>\n**Cooldown aplicado:** 6 horas",
+            color=discord.Color.orange(),
+        )
+        tests_activos.pop(interaction.channel.id, None)
+        await interaction.followup.send("⏰ Cooldown de 6h aplicado. Cerrando canal...", ephemeral=True)
+        try:
+            await interaction.channel.send(
+                f"⏰ <@{info['user_id']}> marcado como **AFK** (cooldown de 6h). Cerrando canal en 5 segundos..."
+            )
+            await asyncio.sleep(5)
+            await interaction.channel.delete(reason="Jugador AFK")
+        except Exception:
+            pass
+
+    @discord.ui.button(label="❌ Cancelar Test", style=discord.ButtonStyle.danger, custom_id="test_cancelar")
+    async def cancelar_test(self, interaction: discord.Interaction, button: discord.ui.Button):
+        info = obtener_datos_test(interaction.channel)
+        if not info:
+            return await interaction.response.send_message(
+                "❌ No encontré información de este test.", ephemeral=True
+            )
+        if interaction.user.id != info["tester_id"] and not es_staff(interaction.user):
+            return await interaction.response.send_message(
+                "❌ Solo el Tester asignado puede cancelar el test.", ephemeral=True
+            )
+
+        await interaction.response.defer(ephemeral=True)
+        guild = interaction.guild
+        nombre_modo = MODOS_SUPABASE.get(info["mode"], info["mode"])
+        await enviar_log(
+            guild,
+            f"❌ Test Cancelado — {nombre_modo}",
+            f"**Jugador:** <@{info['user_id']}>\n**Tester:** <@{info['tester_id']}>\n**Cooldown:** Ninguno",
+            color=discord.Color.red(),
+        )
+        tests_activos.pop(interaction.channel.id, None)
+        await interaction.followup.send("❌ Test cancelado sin cooldown. Cerrando canal...", ephemeral=True)
+        try:
+            await interaction.channel.send(
+                "❌ Test cancelado (sin cooldown). Cerrando canal en 5 segundos..."
+            )
+            await asyncio.sleep(5)
+            await interaction.channel.delete(reason="Test cancelado")
+        except Exception:
+            pass
+
+
+# ==========================================
+# TAREA AUTOMÁTICA DE SINCRONIZACIÓN PREMIUM
+# ==========================================
+@tasks.loop(hours=SYNC_PREMIUM_HORAS)
+async def sincronizar_premium_loop():
+    revisados, cambios, error = await sincronizar_nicks_premium()
+    if error:
+        print(f"⚠️ Error en sincronización Premium automática: {error}")
+    else:
+        print(f"💎 Auto-Sync Premium completado: {revisados} cuenta(s) revisada(s), {len(cambios)} cambio(s).")
+
+
+@sincronizar_premium_loop.before_loop
+async def before_sync_loop():
+    await bot.wait_until_ready()
+
+
+# ==========================================
+# COMANDOS DE ADMINISTRACIÓN Y DIAGNÓSTICO
+# ==========================================
+@bot.command()
+async def registro(ctx: commands.Context):
+    """Publica el panel permanente de Registro con detección automática de Premium."""
+    if not es_staff(ctx.author):
+        return await ctx.send("❌ No tienes permisos para usar `!registro`.")
+
+    try:
+        await ctx.message.delete()
+    except Exception:
+        pass
+
+    await ctx.channel.send(
+        embed=embed_panel_registro(),
+        view=RegistroView(),
     )
-    async def cerrar_ok(
-        self, interaction: discord.Interaction, button: discord.ui.Button
-    ):
-        await self._finalizar_canal(
-            interaction,
-            estado="completado",
-            mensaje_cierre=(
-                f"✅ Test completado (cooldown de **{COOLDOWN_DIAS} días** activo). "
-                "Cerrando canal..."
-            ),
-        )
-
-    @discord.ui.button(
-        label="Marcar AFK",
-        emoji="⏱️",
-        style=discord.ButtonStyle.secondary,
-        custom_id="pvp_marcar_afk",
-        row=1,
-    )
-    async def marcar_afk(
-        self, interaction: discord.Interaction, button: discord.ui.Button
-    ):
-        await self._finalizar_canal(
-            interaction,
-            estado="afk",
-            mensaje_cierre=(
-                f"⏱️ Jugador marcado como **AFK** (cooldown reducido a "
-                f"**{COOLDOWN_AFK_HORAS} horas**). Cerrando canal..."
-            ),
-        )
-
-    @discord.ui.button(
-        label="Cancelar (sin cooldown)",
-        emoji="❌",
-        style=discord.ButtonStyle.danger,
-        custom_id="pvp_cancelar_cd",
-        row=1,
-    )
-    async def cancelar_sin_cd(
-        self, interaction: discord.Interaction, button: discord.ui.Button
-    ):
-        await self._finalizar_canal(
-            interaction,
-            estado="cancelado",
-            mensaje_cierre=(
-                "❌ Atención cancelada **sin aplicar cooldown**. Cerrando canal..."
-            ),
-        )
-
-
-# ---------------- EVENTOS Y COMANDOS ----------------
-
-@bot.event
-async def on_ready():
-    global inicializado
-    print(f"✅ Bot conectado: {bot.user}")
-    if not inicializado:
-        bot.add_view(PersistentQueueView())
-        bot.add_view(AtencionControlView())
-        for guild in bot.guilds:
-            await cargar_y_limpiar_db(guild)
-            await cargar_ranking_testers(guild)
-            await reconstruir_atenciones_activas(guild)
-        inicializado = True
-        print(
-            f"🔘 Listo | Cooldowns: {len(cooldowns)} "
-            f"| Canales con rol guardado: {len(roles_por_canal)} "
-            f"| Atenciones activas: {len(atenciones_activas)}"
-        )
-
-
-@bot.event
-async def on_guild_channel_delete(channel):
-    info = atenciones_activas.pop(channel.id, None)
-    if info:
-        t_id = info.get("tester_id")
-        if t_id and testers_ocupados.get(t_id) == channel.id:
-            testers_ocupados.pop(t_id, None)
 
 
 @bot.command()
-async def instalarwaitlists(ctx):
-    """Coloca automáticamente el panel en todos los canales de waitlist."""
-    if not ctx.author.guild_permissions.administrator:
-        await ctx.send("❌ Solo Administradores pueden usar este comando.")
-        return
+async def sincronizarnicks(ctx: commands.Context):
+    """Fuerza la revisión de cambios de nick en Mojang para todas las cuentas Premium."""
+    if not es_staff(ctx.author):
+        return await ctx.send("❌ Solo Staff puede usar `!sincronizarnicks`.")
+
+    aviso = await ctx.send("🔄 Revisando cuentas Premium en Mojang...")
+    revisados, cambios, error = await sincronizar_nicks_premium(guild_log=ctx.guild)
+    if error:
+        return await aviso.edit(content=f"⚠️ Error durante la sincronización: `{error}`")
+
+    if not cambios:
+        return await aviso.edit(
+            content=f"✅ Revisión lista (**{revisados}** cuenta(s) Premium verificada(s)). Todos los nicks están al día."
+        )
+
+    detalle = "\n".join(f"• `{v}` → **`{n}`**" for v, n, _ in cambios)
+    await aviso.edit(
+        content=f"✅ Se actualizaron **{len(cambios)}** nick(s) Premium en la web (de {revisados} revisados):\n{detalle}"
+    )
+
+
+@bot.command()
+async def nopremium(ctx: commands.Context, miembro: discord.Member = None):
+    """Desvincula el UUID de Mojang de un usuario si es No-Premium usando un nick Premium ajeno."""
+    if not es_staff(ctx.author):
+        return await ctx.send("❌ Solo Staff puede usar `!nopremium`.")
+    if not miembro:
+        return await ctx.send("⚠️ Uso correcto: `!nopremium @usuario`")
+    if not SUPABASE_URL or not SUPABASE_KEY:
+        return await ctx.send("❌ Falta `SUPABASE_KEY` en Render.")
+
+    discord_str = str(miembro.id)
+    headers_rep = headers_supabase(prefer="return=representation")
+    timeout = aiohttp.ClientTimeout(total=15)
+
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            for tabla in ("discord_profiles", "players"):
+                await session.patch(
+                    f"{SUPABASE_URL}/rest/v1/{tabla}?discord_id=eq.{discord_str}",
+                    headers=headers_rep,
+                    json={"mc_uuid": None, "is_premium": False},
+                )
+        await ctx.send(
+            f"✅ {miembro.mention} pasó a modo **🎮 No-Premium** (UUID de Mojang desvinculado)."
+        )
+    except Exception as e:
+        await ctx.send(f"⚠️ Error actualizando en Supabase: `{e}`")
+
+
+@bot.command()
+async def instalarwaitlists(ctx: commands.Context):
+    if not es_staff(ctx.author):
+        return await ctx.send("❌ Solo Administradores o Staff con **Gestionar canales** pueden usar este comando.")
 
     instalados = []
-    sin_rol = []
-
     for canal in ctx.guild.text_channels:
-        nombre_norm = canal.name.lower()
-        if "waitlist" not in nombre_norm and "𝑤𝑎𝑖𝑡𝑙𝑖𝑠𝑡" not in nombre_norm:
+        if "waitlist" not in canal.name.lower():
             continue
-        if nombre_norm.startswith("testers-"):
+        modo_id, modo_display = detectar_modalidad(canal.name)
+        if not modo_id:
             continue
-
-        rol = obtener_rol_tester_canal(ctx.guild, canal.id)
-        if rol:
-            await guardar_rol_canal(ctx.guild, canal.id, rol.id)
-        else:
-            sin_rol.append(canal.mention)
-
-        cola = get_cola(canal.id)
-        embed = construir_embed_publico(ctx.guild, canal.id, cola)
+        rol_tester = obtener_rol_tester(ctx.guild, canal)
         try:
-            msg = await canal.send(embed=embed, view=PersistentQueueView())
-            cola["panel_message_id"] = msg.id
-            instalados.append(
-                f"{canal.mention} → {rol.mention if rol else '⚠️ Sin rol'}"
+            await canal.send(
+                embed=embed_waitlist_cerrada(modo_display, rol_tester),
+                view=WaitlistView(),
             )
-            await asyncio.sleep(0.5)
-        except Exception as e:
-            print(f"⚠️ No se pudo enviar panel en {canal.name}: {e}")
+            estado_rol = rol_tester.mention if rol_tester else "⚠️ Sin rol"
+            instalados.append(f"• {canal.mention} → **{modo_display}** ({estado_rol})")
+        except discord.Forbidden:
+            instalados.append(f"• {canal.mention} → ❌ Sin permisos para escribir")
 
+    await guardar_db(ctx.guild)
     if not instalados:
-        await ctx.send("❌ No encontré canales con `waitlist` en el nombre.")
-        return
-
-    resumen = "\n".join(instalados)
-    extra = (
-        "\n\n⚠️ En los canales marcados sin rol, entra y usa `!settester @RolTester`."
-        if sin_rol
-        else ""
-    )
-    await ctx.send(f"✅ **Waitlists instaladas:**\n{resumen}{extra}")
-
-
-@bot.command()
-async def panel(ctx, rol_tester: discord.Role = None):
-    es_staff = (
-        ctx.author.guild_permissions.administrator
-        or ctx.author.guild_permissions.manage_channels
-    )
-    if not es_staff:
-        await ctx.send("❌ Solo Administradores pueden crear paneles.")
-        return
-
-    if rol_tester is not None:
-        await guardar_rol_canal(ctx.guild, ctx.channel.id, rol_tester.id)
-    else:
-        rol_tester = obtener_rol_tester_canal(ctx.guild, ctx.channel.id)
-        if not rol_tester:
-            await ctx.send(
-                "❌ Menciona el rol de tester para este canal.\n"
-                "Ejemplo: `!panel @Tester UHC`"
-            )
-            return
-
-    cola = get_cola(ctx.channel.id)
-    embed = construir_embed_publico(ctx.guild, ctx.channel.id, cola)
-    msg = await ctx.send(embed=embed, view=PersistentQueueView())
-    cola["panel_message_id"] = msg.id
-
-
-@bot.command()
-async def settester(ctx, rol_tester: discord.Role):
-    es_staff = (
-        ctx.author.guild_permissions.administrator
-        or ctx.author.guild_permissions.manage_channels
-    )
-    if not es_staff:
-        await ctx.send("❌ Solo Administradores pueden cambiar el rol de Tester.")
-        return
-
-    await guardar_rol_canal(ctx.guild, ctx.channel.id, rol_tester.id)
-    await actualizar_panel_publico(ctx.guild, ctx.channel.id)
-    await ctx.send(
-        f"✅ Ahora solo {rol_tester.mention} puede controlar la waitlist de este canal."
-    )
-
-
-@bot.command()
-async def cooldown(ctx, miembro: discord.Member = None):
-    objetivo = miembro or ctx.author
-    expira = obtener_cooldown_activo(ctx.channel.id, objetivo.id)
-    if expira:
-        await ctx.send(
-            f"⏳ {objetivo.mention} tiene cooldown activo en este canal.\n"
-            f"Podrá volver a entrar **<t:{expira}:R>** (<t:{expira}:f>)."
-        )
-    else:
-        await ctx.send(
-            f"✅ {objetivo.mention} no tiene cooldown en este canal."
-        )
-
-
-@bot.command()
-async def quitarcooldown(ctx, miembro: discord.Member):
-    es_admin = ctx.author.guild_permissions.administrator
-    if not es_admin and not es_tester_de_canal(ctx.author, ctx.channel.id):
-        rol_req = obtener_rol_tester_canal(ctx.guild, ctx.channel.id)
-        nombre = rol_req.name if rol_req else "Tester asignado"
-        await ctx.send(
-            f"❌ Solo **{nombre}** o Administradores pueden quitar cooldowns aquí."
-        )
-        return
-    await borrar_cooldown(ctx.guild, ctx.channel.id, miembro.id)
-    await ctx.send(
-        f"✅ Se eliminó el cooldown de {miembro.mention} en este canal."
-    )
-
-
-@bot.command(name="top-testers", aliases=["toptesters"])
-async def top_testers(ctx):
-    conteo = stats_testers.get(ctx.guild.id, {})
-    if not conteo:
-        await ctx.send(
-            "📊 Todavía no hay tests completados registrados en `#logs-tests`."
-        )
-        return
-
-    ordenados = sorted(conteo.items(), key=lambda x: x[1], reverse=True)[:10]
-    medallas = ["🥇", "🥈", "🥉"]
-    lineas = []
-    for idx, (t_id, total) in enumerate(ordenados):
-        prefijo = medallas[idx] if idx < 3 else f"**#{idx + 1}**"
-        lineas.append(f"{prefijo} <@{t_id}> — **{total}** tests")
+        return await ctx.send("⚠️ No encontré canales con `waitlist` en el nombre.")
 
     embed = discord.Embed(
-        title="🏆 Top Testers — PvP Players",
-        description="\n".join(lineas),
-        color=discord.Color.gold(),
+        title="✅ Waitlists Instaladas",
+        description="\n".join(instalados),
+        color=discord.Color.green(),
     )
     await ctx.send(embed=embed)
 
 
 @bot.command()
-async def debug(ctx):
-    rol_tester = obtener_rol_tester_canal(ctx.guild, ctx.channel.id)
-    canal_res = buscar_canal_resultados(ctx.guild, es_high=False)
-    canal_high = buscar_canal_resultados(ctx.guild, es_high=True)
-    perms = ctx.guild.me.guild_permissions
-    mod_detectada = detectar_modalidad_canal(ctx.guild, ctx.channel.id)
+async def panel(ctx: commands.Context, rol_tester: discord.Role = None):
+    if not es_staff(ctx.author):
+        return await ctx.send("❌ No tienes permisos para usar `!panel`.")
+
+    modo_id, modo_display = detectar_modalidad(ctx.channel.name)
+    modo_display = modo_display or ctx.channel.name
+
+    if rol_tester:
+        db_data["tester_roles"][str(ctx.channel.id)] = rol_tester.id
+        await guardar_db(ctx.guild)
+    else:
+        rol_tester = obtener_rol_tester(ctx.guild, ctx.channel)
+
+    try:
+        await ctx.message.delete()
+    except Exception:
+        pass
+
+    await ctx.channel.send(
+        embed=embed_waitlist_cerrada(modo_display, rol_tester),
+        view=WaitlistView(),
+    )
+
+
+@bot.command()
+async def settester(ctx: commands.Context, rol_tester: discord.Role = None):
+    if not es_staff(ctx.author):
+        return await ctx.send("❌ No tienes permisos para usar `!settester`.")
+    if not rol_tester:
+        return await ctx.send("⚠️ Uso correcto: `!settester @RolTester`")
+
+    db_data["tester_roles"][str(ctx.channel.id)] = rol_tester.id
+    await guardar_db(ctx.guild)
+    await actualizar_paneles_cola(ctx.guild, ctx.channel)
+    await ctx.send(f"✅ Rol de Tester para {ctx.channel.mention} actualizado a {rol_tester.mention}.")
+
+
+@bot.command()
+async def quitarcooldown(ctx: commands.Context, miembro: discord.Member = None, modalidad: str = None):
+    if not es_staff(ctx.author) and not any("tester" in r.name.lower() for r in ctx.author.roles):
+        return await ctx.send("❌ Solo Staff o Testers pueden quitar cooldowns.")
+    if not miembro:
+        return await ctx.send("⚠️ Uso: `!quitarcooldown @usuario` o `!quitarcooldown @usuario sword`")
+
+    eliminados = 0
+    if modalidad:
+        modo_id, _ = detectar_modalidad(modalidad)
+        clave = f"{miembro.id}:{modo_id or modalidad.lower()}"
+        if clave in db_data["cooldowns"]:
+            db_data["cooldowns"].pop(clave, None)
+            eliminados = 1
+    else:
+        prefijo = f"{miembro.id}:"
+        for k in [k for k in db_data["cooldowns"] if k.startswith(prefijo)]:
+            db_data["cooldowns"].pop(k, None)
+            eliminados += 1
+
+    await guardar_db(ctx.guild)
+    if eliminados:
+        await ctx.send(f"✅ Se eliminaron **{eliminados}** cooldown(s) de {miembro.mention}.")
+    else:
+        await ctx.send(f"ℹ️ {miembro.mention} no tenía cooldowns activos.")
+
+
+@bot.command()
+async def debug(ctx: commands.Context):
+    guild = ctx.guild
+    rol_tester = obtener_rol_tester(guild, ctx.channel)
+    modo_id, modo_display = detectar_modalidad(ctx.channel.name)
+    ch_res = buscar_canal_por_nombre(guild, "results", excluir="high")
+    ch_high = buscar_canal_por_nombre(guild, "high-results")
+    ch_reg = buscar_canal_por_nombre(guild, "registro")
+    perms = ctx.channel.permissions_for(guild.me)
 
     embed = discord.Embed(
-        title="🔧 Debug — bot-PvPPlayers", color=discord.Color.purple()
+        title="🔧 Debug — bot-PvPPlayers",
+        color=discord.Color.purple(),
     )
     embed.add_field(
         name="Rol Tester de este canal",
-        value=(
-            f"✅ {rol_tester.mention}"
-            if rol_tester
-            else "❌ Sin asignar (usa `!settester @RolTester`)"
-        ),
+        value=f"✅ {rol_tester.mention}" if rol_tester else "❌ Sin rol asignado",
+        inline=True,
     )
     embed.add_field(
         name="Modalidad detectada",
-        value=f"✅ {mod_detectada}" if mod_detectada else "⚠️ Manual en formulario",
+        value=f"✅ {modo_display}" if modo_id else "❌ No detectada",
+        inline=True,
+    )
+    embed.add_field(
+        name="Canal registro",
+        value=f"✅ {ch_reg.mention}" if ch_reg else "⚠️ Crea un canal con `registro` en el nombre",
+        inline=True,
     )
     embed.add_field(
         name="Canal results",
-        value=f"✅ {canal_res.mention}" if canal_res else "❌ No encontrado",
+        value=f"✅ {ch_res.mention}" if ch_res else "❌ No encontrado",
+        inline=True,
     )
     embed.add_field(
         name="Canal high-results",
-        value=f"✅ {canal_high.mention}" if canal_high else "❌ No encontrado",
+        value=f"✅ {ch_high.mention}" if ch_high else "❌ No encontrado",
+        inline=True,
     )
     embed.add_field(
         name="Conexión Supabase",
-        value="✅ Clave configurada" if SUPABASE_KEY else "❌ Falta `SUPABASE_KEY` en Render",
+        value="✅ Clave configurada" if (SUPABASE_URL and SUPABASE_KEY) else "❌ Falta `SUPABASE_KEY` en Render",
+        inline=True,
+    )
+    embed.add_field(
+        name="Auto-Sync Premium",
+        value=f"✅ Activo (cada {SYNC_PREMIUM_HORAS}h)" if sincronizar_premium_loop.is_running() else "⚠️ Inactivo",
+        inline=True,
     )
     embed.add_field(
         name="Permisos Bot",
         value=(
             f"Canales: {'✅' if perms.manage_channels else '❌'} | "
             f"Roles: {'✅' if perms.manage_roles else '❌'} | "
-            f"Reacciones: {'✅' if perms.add_reactions else '⚠️'}"
+            f"Reacciones: {'✅' if perms.add_reactions else '❌'}"
         ),
+        inline=False,
     )
     await ctx.send(embed=embed)
 
 
-keep_alive()
-bot.run(os.environ["DISCORD_TOKEN"])
+# ==========================================
+# INICIO DEL BOT
+# ==========================================
+@bot.event
+async def on_ready():
+    if not getattr(bot, "views_loaded", False):
+        bot.add_view(RegistroView())
+        bot.add_view(WaitlistView())
+        bot.add_view(TesterQueueView())
+        bot.add_view(TestChannelView())
+        bot.views_loaded = True
+
+    for guild in bot.guilds:
+        await cargar_db(guild)
+
+    if not sincronizar_premium_loop.is_running():
+        sincronizar_premium_loop.start()
+
+    print(f"✅ Bot conectado como {bot.user} (ID: {bot.user.id})")
+
+
+if __name__ == "__main__":
+    keep_alive()
+    if not DISCORD_TOKEN:
+        raise RuntimeError("Falta la variable de entorno DISCORD_TOKEN.")
+    bot.run(DISCORD_TOKEN)
