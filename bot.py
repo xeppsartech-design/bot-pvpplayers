@@ -1745,12 +1745,16 @@ class SeleccionModalidadHT3Select(discord.ui.Select):
 
         elegido_id = self.values[0]
         if elegido_id not in validos_ids:
-            return await interaction.response.send_message(
-                "❌ Ya no cumples con el requisito de **MT3+** en esa modalidad.",
-                ephemeral=True,
+            return await interaction.response.edit_message(
+                content="❌ Ya no cumples con el requisito de **MT3+** en esa modalidad.",
+                view=None,
             )
 
-        await interaction.response.defer(ephemeral=True)
+        # Cierra el menú desplegable de inmediato para que no pueda repetirse
+        await interaction.response.edit_message(
+            content="⏳ Creando tu sala privada para la evaluación...",
+            view=None,
+        )
 
         gm_display, rol_nombre = dict(
             (gm_id, (gm_disp, r_nom)) for gm_id, gm_disp, r_nom in opciones_actuales
@@ -1799,9 +1803,8 @@ class SeleccionModalidadHT3Select(discord.ui.Select):
                 reason=f"Solicitud HT3+ ({gm_display}) de {interaction.user}",
             )
         except discord.Forbidden:
-            return await interaction.followup.send(
-                "❌ No tengo permiso de **Gestionar canales** para crear la sala HT3+.",
-                ephemeral=True,
+            return await interaction.edit_original_response(
+                content="❌ No tengo permiso de **Gestionar canales** para crear la sala HT3+."
             )
 
         menciones_testers = " ".join(r.mention for r in roles_tester_modo)
@@ -1834,9 +1837,8 @@ class SeleccionModalidadHT3Select(discord.ui.Select):
             f"**Jugador:** {interaction.user.mention} (`{nick}`)\n**Modalidad:** {gm_display} (`{rol_nombre}`)\n**Sala:** {canal_ht3.mention}",
             color=discord.Color.gold(),
         )
-        await interaction.followup.send(
-            f"✅ Solicitud enviada para **{gm_display}**. Se abrió tu sala en {canal_ht3.mention}.",
-            ephemeral=True,
+        await interaction.edit_original_response(
+            content=f"✅ Solicitud enviada para **{gm_display}**. Se abrió tu sala en {canal_ht3.mention}."
         )
 
 
