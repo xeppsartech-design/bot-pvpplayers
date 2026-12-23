@@ -758,22 +758,41 @@ async def registrar_o_actualizar_perfil(user_id: int, nick: str, region: str):
             if es_premium:
                 nick = nick_oficial
 
-                async with session.get(
-                    f"{SUPABASE_URL}/rest/v1/discord_profiles"
-                    f"?mc_uuid=eq.{quote(mc_uuid, safe='')}&select=discord_id,username",
-                    headers=headers_supabase(),
-                ) as resp:
-                    if resp.status == 200:
-                        filas_u = await resp.json()
-                        for f in filas_u:
-                            if f.get("discord_id") != discord_str:
-                                return (
-                                    False,
-                                    f"❌ La cuenta Premium **`{nick}`** ya está vinculada a otro usuario (<@{f['discord_id']}>).",
-                                    False,
-                                    nick,
-                                    None,
-                                )
+                # 0. Bloquear si este Discord ya tiene una cuenta vinculada (Premium o No-Premium)
+            async with session.get(
+                f"{SUPABASE_URL}/rest/v1/discord_profiles"
+                f"?discord_id=eq.{discord_str}&select=username,region,mc_uuid,is_premium",
+                headers=headers_supabase(),
+            ) as resp:
+                if resp.status == 200:
+                    propios = await resp.json()
+                    if propios:
+                        perfil_act = propios[0]
+                        nick_act = perfil_act.get("username", nick)
+                        region_act = perfil_act.get("region", region)
+                        uuid_act = perfil_act.get("mc_uuid")
+                        es_prem_act = bool(perfil_act.get("is_premium"))
+
+                        if es_prem_act:
+                            detalle_tipo = (
+                                "Tu cuenta **Premium** ya está vinculada permanentemente.\n"
+                                "Si cambias de nick en Minecraft, se actualizará sola en la web."
+                            )
+                        else:
+                            detalle_tipo = (
+                                "Tu cuenta **No-Premium** ya quedó registrada de forma permanente.\n"
+                                "No puedes volver a rellenar el formulario para cambiarla."
+                            )
+
+                        return (
+                            False,
+                            f"🔒 Ya tienes un registro activo como **`{nick_act}`** (`{region_act}`).\n"
+                            f"{detalle_tipo}\n"
+                            f"*(Si cometiste un error al escribir tu nick, contacta al Staff para revisión).* ",
+                            es_prem_act,
+                            nick_act,
+                            uuid_act,
+                        )
 
             # 1. Verificar que otro Discord no tenga ese mismo nick en discord_profiles
             nick_esc = quote(escapar_ilike(nick), safe="")
@@ -1207,11 +1226,12 @@ def embed_panel_registro(guild: discord.Guild = None) -> discord.Embed:
             "Si obtienes **HT3 o superior**, tu resultado se publicará en **High Results**.\n\n"
             "• **Región:** debe ser la región del servidor en la que deseas ser testeado (`SA`, `NA`, `EU`).\n\n"
             "• **Username:** debe ser el nick exacto de la cuenta de Minecraft con la que harás el test.\n\n"
+            "⚠️ **REGISTRO ÚNICO Y PERMANENTE:** una vez enviado el formulario, **NO podrás volver a registrarte** "
+            "(aplica tanto para cuentas **Premium** como **No-Premium**). Escribe tu nick exacto.\n\n"
             "🛑 **Proporcionar información falsa resultará en un test denegado.**"
         ),
         color=COLOR_CARMESI,
     )
-
 
 def embed_waitlist_cerrada(
     modo_display: str, rol_tester: discord.Role | None, limite: int = LIMITE_COLA_DEFAULT
@@ -1362,10 +1382,17 @@ def jugador_tiene_test_activo(guild: discord.Guild, user_id: int) -> discord.Tex
 # ==========================================
 # MODALES (REGISTRO Y ENTREGAR TIER)
 # ==========================================
-class RegistroModal(discord.ui.Modal, title="Verificar Cuenta de Minecraft"):
+class RegistroModal(discord.ui.Modal, title="Verificar Cuenta (Registro Único)"):
+    aviso_input = discord.ui.TextInput(
+        label="⚠️ No podrás volver a registrarte (Prem/No-Prem)",
+        default="CONFIRMO QUE ES MI NICK DEFINITIVO",
+        required=True,
+        min_length=1,
+        max_length=60,
+    )
     nick_input = discord.ui.TextInput(
-        label="Username de Minecraft",
-        placeholder="Ej: Notch (sin espacios)",
+        label="Username exacto de Minecraft (sin espacios)",
+        placeholder="Ej: Notch",
         min_length=2,
         max_length=20,
         required=True,
@@ -1395,7 +1422,7 @@ class RegistroModal(discord.ui.Modal, title="Verificar Cuenta de Minecraft"):
         if ok:
             avatar_ref = mc_uuid if (es_premium and mc_uuid) else nick_final
             embed = discord.Embed(
-                title="Cuenta Verificada",
+                title="Cuenta Verificada (Registro Permanente)",
                 description=f"\u200b\n{mensaje}",
                 color=COLOR_ACTIVO,
             )
@@ -1576,13 +1603,19 @@ class RegistroView(discord.ui.View):
     )
     async def abrir_registro(self, interaction: discord.Interaction, button: discord.ui.Button):
         perfil = await obtener_registro_supabase(
-            interaction.user.id, refrescar_mojang=False, timeout_seg=2.0
+            interaction.user.id, refrescar_mojang=False, timeout_seg=2.5
         )
-        if perfil and perfil.get("is_premium"):
+        if perfil:
+            es_prem = bool(perfil.get("is_premium"))
+            extra = (
+                "Si cambias de nick en Mojang, se actualizará solo en la web."
+                if es_prem
+                else "Las cuentas No-Premium tampoco pueden re-registrarse."
+            )
             return await interaction.response.send_message(
-                f"🔒 Tu cuenta **Premium** ya está vinculada permanentemente como **`{perfil['username']}`** (`{perfil['region']}`).\n"
-                f"No necesitas volver a registrarte: si cambias de nick en Minecraft, se actualizará solo en la web.\n"
-                f"*(Si hubo un error al vincular tu cuenta, contacta al Staff).*",
+                f"🔒 Ya tienes tu cuenta registrada como **`{perfil['username']}`** (`{perfil['region']}`).\n"
+                f"{extra}\n"
+                f"*(Si hubo un error en tu nick, pide ayuda al Staff).* ",
                 ephemeral=True,
             )
         await interaction.response.send_modal(RegistroModal())
