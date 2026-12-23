@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import re
 from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
 
@@ -28,9 +29,9 @@ COLOR_BLURPLE = discord.Color.from_rgb(88, 101, 242)
 
 # Orden importante: modalidades compuestas antes que las simples
 MODOS_CONFIG = [
-    ("spearmace", "Spear Mace", ["spear-mace", "spearmace", "spear"]),
+    ("spearmace", "Spear Mace", ["spear-mace", "spearmace", "spear mace", "spear"]),
     ("dsmp", "DSMP", ["dsmp"]),
-    ("nethpot", "NethPot", ["nethpot", "neth-pot", "neth"]),
+    ("nethpot", "NethPot", ["nethpot", "neth-pot", "neth pot", "neth"]),
     ("crystal", "Crystal", ["crystal", "cpvp", "vanilla"]),
     ("sword", "Sword", ["sword"]),
     ("uhc", "UHC", ["uhc"]),
@@ -103,6 +104,92 @@ def buscar_rol_tester_auto(guild: discord.Guild, gamemode_id: str):
         if any(k in rname for k in keywords):
             return rol
     return None
+
+
+def extraer_tier_de_rol(nombre_rol: str) -> str | None:
+    m = re.search(r"(?<![A-Z0-9])([HML]T[1-5])(?![A-Z0-9])", nombre_rol.upper())
+    return m.group(1) if m else None
+
+
+def rol_es_tier_de_modalidad(nombre_rol: str, gamemode_id: str) -> bool:
+    """Detecta si un rol es un tier (HT1-LT5) correspondiente a una modalidad específica."""
+    if not gamemode_id:
+        return False
+    rname = nombre_rol.lower()
+    if "tester" in rname or "overall" in rname:
+        return False
+    if not extraer_tier_de_rol(nombre_rol):
+        return False
+    if gamemode_id == "smp" and "dsmp" in rname:
+        return False
+    if gamemode_id == "pot" and "neth" in rname:
+        return False
+    if gamemode_id == "mace" and "spear" in rname:
+        return False
+
+    keywords = []
+    for codigo, _, kws in MODOS_CONFIG:
+        if codigo == gamemode_id:
+            keywords = kws
+            break
+
+    for k in keywords:
+        if re.search(rf"(?<![a-z0-9]){re.escape(k)}(?![a-z0-9])", rname):
+            return True
+    return False
+
+
+async def actualizar_rol_tier_modalidad(
+    guild: discord.Guild, miembro: discord.Member | None, gamemode_id: str, tier_nuevo: str
+) -> str:
+    """Quita el tier anterior de esa modalidad y asigna el rol del tier nuevo."""
+    nombre_modo = MODOS_SUPABASE.get(gamemode_id, gamemode_id)
+    rol_nuevo = None
+    for r in guild.roles:
+        if rol_es_tier_de_modalidad(r.name, gamemode_id) and extraer_tier_de_rol(r.name) == tier_nuevo:
+            rol_nuevo = r
+            break
+
+    if not rol_nuevo:
+        return (
+            f"ℹ️ No existe un rol para **{tier_nuevo} {nombre_modo}** en el servidor "
+            f"(ej: `{tier_nuevo} {nombre_modo}`)."
+        )
+
+    if not miembro:
+        return f"ℹ️ El jugador no está en el servidor para asignarle {rol_nuevo.mention}."
+
+    ya_tenia = rol_nuevo in miembro.roles
+    roles_viejos = [
+        r for r in miembro.roles
+        if r.id != rol_nuevo.id and rol_es_tier_de_modalidad(r.name, gamemode_id)
+    ]
+
+    try:
+        if roles_viejos:
+            await miembro.remove_roles(
+                *roles_viejos,
+                reason=f"Actualización de tier en {nombre_modo} a {tier_nuevo}",
+            )
+        if not ya_tenia:
+            await miembro.add_roles(
+                rol_nuevo,
+                reason=f"Tier {tier_nuevo} en {nombre_modo}",
+            )
+    except discord.Forbidden:
+        return (
+            f"⚠️ No pude actualizar {rol_nuevo.mention} "
+            f"(sube el rol del bot por encima de los roles de tier)."
+        )
+    except Exception as e:
+        return f"⚠️ Error actualizando roles: `{e}`"
+
+    if roles_viejos:
+        quitados = ", ".join(r.mention for r in roles_viejos)
+        return f"🏅 Rol actualizado en **{nombre_modo}**: {quitados} → {rol_nuevo.mention}."
+    if ya_tenia:
+        return f"🏅 Mantiene el rol {rol_nuevo.mention}."
+    return f"🏅 Rol {rol_nuevo.mention} asignado."
 
 
 def buscar_canal_por_nombre(guild: discord.Guild, palabra: str, excluir: str = None):
@@ -1143,22 +1230,9 @@ class EntregarTierModal(discord.ui.Modal, title="Entregar Tier"):
             except Exception as e:
                 msg_discord = f"⚠️ Error publicando en {canal_res.mention}: `{e}`"
 
-        # 4. Asignar rol de Tier si existe en el servidor
-        msg_rol = ""
+        # 4. Actualizar rol de Tier de esa modalidad (quita el anterior y asigna el nuevo)
         miembro = guild.get_member(self.user_id)
-        rol_tier = discord.utils.find(
-            lambda r: r.name.strip().upper() == tier_nuevo, guild.roles
-        )
-        if not rol_tier:
-            msg_rol = f"ℹ️ No existe un rol llamado `{tier_nuevo}` en el servidor."
-        elif miembro:
-            try:
-                await miembro.add_roles(rol_tier, reason=f"Tier {tier_nuevo} en {nombre_modo}")
-                msg_rol = f"🏅 Rol {rol_tier.mention} asignado."
-            except discord.Forbidden:
-                msg_rol = f"⚠️ No pude asignar {rol_tier.mention} (sube el rol del bot por encima)."
-            except Exception as e:
-                msg_rol = f"⚠️ Error asignando rol: `{e}`"
+        msg_rol = await actualizar_rol_tier_modalidad(guild, miembro, gamemode_id, tier_nuevo)
 
         # 5. Cooldown de 3 días + Log + Cerrar canal
         await aplicar_cooldown(guild, self.user_id, gamemode_id, COOLDOWN_NORMAL_HORAS)
