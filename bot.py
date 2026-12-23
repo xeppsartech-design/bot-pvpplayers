@@ -167,23 +167,6 @@ def extraer_tier_de_rol(nombre_rol: str) -> str | None:
     return m.group(1) if m else None
 
 
-def miembro_tiene_ht3_plus(member: discord.Member) -> list[str]:
-    """Devuelve los roles MT3+ exactos del miembro (excluye @everyone, testers y pings)."""
-    if not isinstance(member, discord.Member):
-        return []
-    encontrados = []
-    for rol in member.roles:
-        if rol.is_default():
-            continue
-        nombre = rol.name.lower()
-        if "tester" in nombre or "ping" in nombre:
-            continue
-        codigo = extraer_tier_de_rol(rol.name)
-        if codigo in TIERS_REQUISITO_HT3:
-            encontrados.append(rol.name)
-    return encontrados
-
-
 def rol_es_tier_de_modalidad(nombre_rol: str, gamemode_id: str) -> bool:
     """Detecta si un rol es un tier (HT1-LT5) correspondiente a una modalidad específica."""
     if not gamemode_id:
@@ -210,6 +193,48 @@ def rol_es_tier_de_modalidad(nombre_rol: str, gamemode_id: str) -> bool:
         if re.search(rf"(?<![a-z0-9]){re.escape(k)}(?![a-z0-9])", rname):
             return True
     return False
+
+
+def obtener_modalidades_ht3_plus(guild: discord.Guild, member: discord.Member) -> list[tuple[str, str, str]]:
+    """Devuelve [(gamemode_id, modo_display, rol_nombre), ...] para las modalidades donde el usuario tiene MT3+."""
+    if not isinstance(member, discord.Member):
+        return []
+
+    encontradas = []
+    vistas = set()
+
+    for rol in member.roles:
+        if rol.is_default():
+            continue
+        rname = rol.name.lower()
+        if "tester" in rname or "ping" in rname:
+            continue
+
+        codigo_tier = extraer_tier_de_rol(rol.name)
+        if codigo_tier not in TIERS_REQUISITO_HT3:
+            continue
+
+        modo_match = None
+        for codigo_modo, nombre_modo in MODOS_SUPABASE.items():
+            if rol_es_tier_de_modalidad(rol.name, codigo_modo):
+                modo_match = (codigo_modo, nombre_modo)
+                break
+
+        if modo_match:
+            gm_id, gm_display = modo_match
+            if gm_id not in vistas:
+                vistas.add(gm_id)
+                encontradas.append((gm_id, gm_display, rol.name))
+        else:
+            clave_fallback = f"rol:{rol.id}"
+            if clave_fallback not in vistas:
+                vistas.add(clave_fallback)
+                encontradas.append((f"rol_{rol.id}", rol.name, rol.name))
+
+    encontradas.sort(
+        key=lambda x: ORDEN_MODOS.index(x[0]) if x[0] in ORDEN_MODOS else 999
+    )
+    return encontradas
 
 
 async def actualizar_rol_tier_modalidad(
@@ -1256,7 +1281,7 @@ def embed_panel_ht3() -> discord.Embed:
             "Canal exclusivo para jugadores que ya cuentan con **cualquier rol MT3 o superior** "
             "(`MT3`, `HT3`, `LT2`, `MT2`, `HT2`, `LT1`, `MT1` o `HT1`) en alguna modalidad.\n\n"
             "• **Requisitos:** tener al menos un rol **MT3+** y cuenta verificada en `#registro`.\n"
-            "• **Proceso:** al enviar tu solicitud se abrirá una sala privada con Owners/Admins.\n"
+            "• **Proceso:** pulsa el botón y selecciona en el menú la modalidad donde tienes **MT3+** para abrir tu sala privada.\n"
             "• **Publicación:** los resultados HT3+ se gestionan por administración y se reflejan en la web."
         ),
         color=discord.Color.gold(),
@@ -1410,7 +1435,7 @@ def jugador_tiene_test_activo(guild: discord.Guild, user_id: int) -> discord.Tex
 
 
 # ==========================================
-# MODALES (REGISTRO, ENTREGAR TIER Y HT3+)
+# MODALES (REGISTRO Y ENTREGAR TIER)
 # ==========================================
 class RegistroModal(discord.ui.Modal, title="Verificar Cuenta (Registro Único)"):
     aviso_input = discord.ui.TextInput(
@@ -1619,91 +1644,8 @@ class EntregarTierModal(discord.ui.Modal, title="Entregar Tier"):
             pass
 
 
-class SolicitudHT3Modal(discord.ui.Modal, title="Solicitar Test HT3+"):
-    modalidad_input = discord.ui.TextInput(
-        label="Modalidad a evaluar",
-        placeholder="Ej: Crystal, Sword, NethPot, UHC, Axe...",
-        min_length=2,
-        max_length=30,
-        required=True,
-    )
-
-    async def on_submit(self, interaction: discord.Interaction):
-        guild = interaction.guild
-        miembro = guild.get_member(interaction.user.id) if guild else None
-        roles_ht3 = miembro_tiene_ht3_plus(miembro or interaction.user)
-        if not roles_ht3:
-            return await interaction.response.send_message(
-                "❌ Ya no cumples con el requisito de tener un rol **MT3 o superior**.",
-                ephemeral=True,
-            )
-
-        await interaction.response.defer(ephemeral=True)
-        modo_raw = self.modalidad_input.value.strip()
-        modo_id, modo_display = detectar_modalidad(modo_raw)
-        etiqueta_modo = modo_display or modo_raw
-
-        perfil = await obtener_registro_supabase(interaction.user.id, refrescar_mojang=True)
-        nick = perfil["username"] if perfil else interaction.user.display_name
-        region = perfil["region"] if perfil else "N/A"
-
-        roles_admins = [
-            r for r in guild.roles
-            if r.permissions.administrator or r.permissions.manage_guild
-        ]
-        overwrites = {
-            guild.default_role: discord.PermissionOverwrite(view_channel=False),
-            guild.me: discord.PermissionOverwrite(
-                view_channel=True, send_messages=True, manage_channels=True, embed_links=True
-            ),
-            interaction.user: discord.PermissionOverwrite(
-                view_channel=True, send_messages=True, read_message_history=True
-            ),
-        }
-        for rol in roles_admins[:5]:
-            overwrites[rol] = discord.PermissionOverwrite(
-                view_channel=True, send_messages=True, read_message_history=True
-            )
-
-        nombre_limpio = "".join(c for c in interaction.user.name.lower() if c.isalnum())[:12] or "player"
-        try:
-            canal_ht3 = await guild.create_text_channel(
-                name=f"ht3-{modo_id or 'req'}-{nombre_limpio}",
-                category=interaction.channel.category,
-                overwrites=overwrites,
-                reason=f"Solicitud HT3+ de {interaction.user}",
-            )
-        except discord.Forbidden:
-            return await interaction.followup.send(
-                "❌ No tengo permiso de **Gestionar canales** para crear la sala HT3+.",
-                ephemeral=True,
-            )
-
-        embed_ticket = discord.Embed(
-            title=f"👑 Solicitud HT3+ — {etiqueta_modo}",
-            description=(
-                "\u200b\n"
-                f"• **Jugador:** {interaction.user.mention}\n"
-                f"• **Nick / Región:** `{nick}` (`{region}`)\n"
-                f"• **Roles MT3+ actuales:** {', '.join(f'`{r}`' for r in roles_ht3)}"
-            ),
-            color=discord.Color.gold(),
-        )
-        await canal_ht3.send(content=interaction.user.mention, embed=embed_ticket)
-        await enviar_log(
-            guild,
-            "👑 Nueva Solicitud HT3+",
-            f"**Jugador:** {interaction.user.mention} (`{nick}`)\n**Modalidad:** {etiqueta_modo}\n**Sala:** {canal_ht3.mention}",
-            color=discord.Color.gold(),
-        )
-        await interaction.followup.send(
-            f"✅ Solicitud enviada. Se abrió tu sala en {canal_ht3.mention}.",
-            ephemeral=True,
-        )
-
-
 # ==========================================
-# VISTAS PERSISTENTES (BOTONES LIMPIOS)
+# VISTAS PERSISTENTES Y MENÚ HT3+
 # ==========================================
 class RegistroView(discord.ui.View):
     def __init__(self):
@@ -1766,6 +1708,120 @@ class RegistroView(discord.ui.View):
         await interaction.followup.send(embed=embed, ephemeral=True)
 
 
+class SeleccionModalidadHT3Select(discord.ui.Select):
+    def __init__(self, opciones_ht3: list[tuple[str, str, str]], categoria_id: int | None):
+        self.mapa_opciones = {
+            gm_id: (gm_display, rol_nombre) for gm_id, gm_display, rol_nombre in opciones_ht3
+        }
+        self.categoria_id = categoria_id
+
+        options = [
+            discord.SelectOption(
+                label=gm_display[:100],
+                value=gm_id[:100],
+                description=f"Rol detectado: {rol_nombre}"[:100],
+            )
+            for gm_id, gm_display, rol_nombre in opciones_ht3[:25]
+        ]
+
+        super().__init__(
+            placeholder="Elige la modalidad MT3+ a testear...",
+            min_values=1,
+            max_values=1,
+            options=options,
+        )
+
+    async def callback(self, interaction: discord.Interaction):
+        guild = interaction.guild
+        if not guild:
+            return await interaction.response.send_message("❌ Error de servidor.", ephemeral=True)
+
+        miembro = guild.get_member(interaction.user.id)
+        opciones_actuales = obtener_modalidades_ht3_plus(guild, miembro or interaction.user)
+        validos_ids = {gm_id for gm_id, _, _ in opciones_actuales}
+
+        elegido_id = self.values[0]
+        if elegido_id not in validos_ids:
+            return await interaction.response.send_message(
+                "❌ Ya no cumples con el requisito de **MT3+** en esa modalidad.",
+                ephemeral=True,
+            )
+
+        await interaction.response.defer(ephemeral=True)
+
+        gm_display, rol_nombre = dict(
+            (gm_id, (gm_disp, r_nom)) for gm_id, gm_disp, r_nom in opciones_actuales
+        )[elegido_id]
+        slug_modo = elegido_id if elegido_id in MODOS_SUPABASE else "ht3"
+
+        perfil = await obtener_registro_supabase(interaction.user.id, refrescar_mojang=True)
+        nick = perfil["username"] if perfil else interaction.user.display_name
+        region = perfil["region"] if perfil else "N/A"
+
+        roles_admins = [
+            r for r in guild.roles
+            if r.permissions.administrator or r.permissions.manage_guild
+        ]
+        overwrites = {
+            guild.default_role: discord.PermissionOverwrite(view_channel=False),
+            guild.me: discord.PermissionOverwrite(
+                view_channel=True, send_messages=True, manage_channels=True, embed_links=True
+            ),
+            interaction.user: discord.PermissionOverwrite(
+                view_channel=True, send_messages=True, read_message_history=True
+            ),
+        }
+        for rol in roles_admins[:5]:
+            overwrites[rol] = discord.PermissionOverwrite(
+                view_channel=True, send_messages=True, read_message_history=True
+            )
+
+        categoria = guild.get_channel(self.categoria_id) if self.categoria_id else interaction.channel.category
+        nombre_limpio = "".join(c for c in interaction.user.name.lower() if c.isalnum())[:12] or "player"
+
+        try:
+            canal_ht3 = await guild.create_text_channel(
+                name=f"ht3-{slug_modo}-{nombre_limpio}",
+                category=categoria,
+                overwrites=overwrites,
+                reason=f"Solicitud HT3+ ({gm_display}) de {interaction.user}",
+            )
+        except discord.Forbidden:
+            return await interaction.followup.send(
+                "❌ No tengo permiso de **Gestionar canales** para crear la sala HT3+.",
+                ephemeral=True,
+            )
+
+        embed_ticket = discord.Embed(
+            title=f"👑 Solicitud HT3+ — {gm_display}",
+            description=(
+                "\u200b\n"
+                f"• **Jugador:** {interaction.user.mention}\n"
+                f"• **Nick / Región:** `{nick}` (`{region}`)\n"
+                f"• **Modalidad elegida:** **{gm_display}**\n"
+                f"• **Rol MT3+:** `{rol_nombre}`"
+            ),
+            color=discord.Color.gold(),
+        )
+        await canal_ht3.send(content=interaction.user.mention, embed=embed_ticket)
+        await enviar_log(
+            guild,
+            "👑 Nueva Solicitud HT3+",
+            f"**Jugador:** {interaction.user.mention} (`{nick}`)\n**Modalidad:** {gm_display} (`{rol_nombre}`)\n**Sala:** {canal_ht3.mention}",
+            color=discord.Color.gold(),
+        )
+        await interaction.followup.send(
+            f"✅ Solicitud enviada para **{gm_display}**. Se abrió tu sala en {canal_ht3.mention}.",
+            ephemeral=True,
+        )
+
+
+class SeleccionModalidadHT3View(discord.ui.View):
+    def __init__(self, opciones_ht3: list[tuple[str, str, str]], categoria_id: int | None):
+        super().__init__(timeout=120)
+        self.add_item(SeleccionModalidadHT3Select(opciones_ht3, categoria_id))
+
+
 class SolicitudHT3View(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
@@ -1776,15 +1832,23 @@ class SolicitudHT3View(discord.ui.View):
         custom_id="ht3_solicitar",
     )
     async def solicitar(self, interaction: discord.Interaction, button: discord.ui.Button):
-        miembro = interaction.guild.get_member(interaction.user.id) if interaction.guild else None
-        roles_ht3 = miembro_tiene_ht3_plus(miembro or interaction.user)
-        if not roles_ht3:
+        guild = interaction.guild
+        miembro = guild.get_member(interaction.user.id) if guild else None
+        opciones_ht3 = obtener_modalidades_ht3_plus(guild, miembro or interaction.user) if guild else []
+
+        if not opciones_ht3:
             return await interaction.response.send_message(
                 "🔒 Acceso denegado: necesitas tener al menos un rol **MT3** o superior "
                 "(`MT3`, `HT3`, `LT2`, `MT2`, `HT2`, `LT1`, `MT1`, `HT1`) en alguna modalidad.",
                 ephemeral=True,
             )
-        await interaction.response.send_modal(SolicitudHT3Modal())
+
+        categoria_id = interaction.channel.category.id if (interaction.channel and interaction.channel.category) else None
+        await interaction.response.send_message(
+            "👑 Selecciona la modalidad en la que tienes **MT3+** y deseas ser testeado:",
+            view=SeleccionModalidadHT3View(opciones_ht3, categoria_id),
+            ephemeral=True,
+        )
 
 
 class WaitlistView(discord.ui.View):
