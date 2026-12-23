@@ -32,7 +32,7 @@ MODOS_CONFIG = [
     ("spearmace", "Spear Mace", ["spear-mace", "spearmace", "spear mace", "spear"]),
     ("dsmp", "DSMP", ["dsmp"]),
     ("nethpot", "NethPot", ["nethpot", "neth-pot", "neth pot", "neth"]),
-    ("crystal", "Crystal", ["crystal", "cpvp", "vanilla"]),
+    ("vanilla", "Crystal", ["crystal", "cpvp", "vanilla"]),
     ("sword", "Sword", ["sword"]),
     ("uhc", "UHC", ["uhc"]),
     ("axe", "Axe", ["axe"]),
@@ -142,7 +142,7 @@ def rol_es_tier_de_modalidad(nombre_rol: str, gamemode_id: str) -> bool:
 async def actualizar_rol_tier_modalidad(
     guild: discord.Guild, miembro: discord.Member | None, gamemode_id: str, tier_nuevo: str
 ) -> str:
-    """Quita el tier anterior de esa modalidad y asigna el rol del tier nuevo."""
+    """Quita Unranked y el tier anterior de esa modalidad, y asigna el rol del tier nuevo."""
     nombre_modo = MODOS_SUPABASE.get(gamemode_id, gamemode_id)
     rol_nuevo = None
     for r in guild.roles:
@@ -164,11 +164,16 @@ async def actualizar_rol_tier_modalidad(
         r for r in miembro.roles
         if r.id != rol_nuevo.id and rol_es_tier_de_modalidad(r.name, gamemode_id)
     ]
+    roles_unranked = [
+        r for r in miembro.roles
+        if r.id != rol_nuevo.id and "unranked" in r.name.lower()
+    ]
+    roles_a_quitar = list({r.id: r for r in (roles_viejos + roles_unranked)}.values())
 
     try:
-        if roles_viejos:
+        if roles_a_quitar:
             await miembro.remove_roles(
-                *roles_viejos,
+                *roles_a_quitar,
                 reason=f"Actualización de tier en {nombre_modo} a {tier_nuevo}",
             )
         if not ya_tenia:
@@ -179,13 +184,13 @@ async def actualizar_rol_tier_modalidad(
     except discord.Forbidden:
         return (
             f"⚠️ No pude actualizar {rol_nuevo.mention} "
-            f"(sube el rol del bot por encima de los roles de tier)."
+            f"(sube el rol del bot por encima de los roles de tier y Unranked)."
         )
     except Exception as e:
         return f"⚠️ Error actualizando roles: `{e}`"
 
-    if roles_viejos:
-        quitados = ", ".join(r.mention for r in roles_viejos)
+    if roles_a_quitar:
+        quitados = ", ".join(r.mention for r in roles_a_quitar)
         return f"🏅 Rol actualizado en **{nombre_modo}**: {quitados} → {rol_nuevo.mention}."
     if ya_tenia:
         return f"🏅 Mantiene el rol {rol_nuevo.mention}."
@@ -1114,8 +1119,8 @@ class RegistroModal(discord.ui.Modal, title="Verificar Cuenta de Minecraft"):
 
 class EntregarTierModal(discord.ui.Modal, title="Entregar Tier"):
     tier_input = discord.ui.TextInput(
-        label="Tier obtenido (HT1 hasta LT5)",
-        placeholder="Ej: LT3, HT3, HT4...",
+        label="Tier obtenido (LT5 hasta LT3; HT3+ Admin)",
+        placeholder="Ej: LT5, MT4, HT4, LT3...",
         min_length=3,
         max_length=4,
         required=True,
@@ -1141,7 +1146,13 @@ class EntregarTierModal(discord.ui.Modal, title="Entregar Tier"):
 
         if tier_nuevo not in TIERS_VALIDOS:
             return await interaction.response.send_message(
-                f"❌ Tier inválido (`{tier_nuevo}`). Usa uno entre **HT1** y **LT5** (ej: `LT4`, `HT3`, `MT2`).",
+                f"❌ Tier inválido (`{tier_nuevo}`). Usa uno entre **HT1** y **LT5** (ej: `LT4`, `HT4`, `LT3`).",
+                ephemeral=True,
+            )
+
+        if tier_nuevo in HIGH_TIERS and not es_staff(interaction.user):
+            return await interaction.response.send_message(
+                "❌ Los tiers **HT3 o superiores** solo los asignan Owners/Administradores.",
                 ephemeral=True,
             )
 
@@ -1187,50 +1198,49 @@ class EntregarTierModal(discord.ui.Modal, title="Entregar Tier"):
             is_premium=is_premium,
         )
 
-        # 3. Publicar resultado en results o high-results (HT3+)
+        # 3. Publicar resultado solo en #results (HT3+ lo publican Owners/Admins en #high-results)
         es_high = tier_nuevo in HIGH_TIERS
+        msg_discord = ""
         if es_high:
-            canal_res = buscar_canal_por_nombre(guild, "high-results")
-            if not canal_res:
-                canal_res = buscar_canal_por_nombre(guild, "results", excluir="high")
+            msg_discord = (
+                "ℹ️ Tier alto (**HT3+**): no se publicó en `#high-results` "
+                "(los Owners/Admins lo publican manualmente)."
+            )
         else:
             canal_res = buscar_canal_por_nombre(guild, "results", excluir="high")
+            if not canal_res:
+                msg_discord = "⚠️ No encontré un canal con `results` en el nombre."
+            else:
+                avatar_ref = mc_uuid if (is_premium and mc_uuid) else nick
+                embed_res = discord.Embed(
+                    title=f"{nick}'s Test Results 🏆",
+                    color=COLOR_BLURPLE,
+                    timestamp=datetime.now(timezone.utc),
+                )
+                embed_res.set_thumbnail(
+                    url=f"https://mc-heads.net/avatar/{quote(avatar_ref, safe='')}/128"
+                )
+                embed_res.add_field(name="Tester:", value=f"<@{self.tester_id}>", inline=False)
+                embed_res.add_field(name="Region:", value=region, inline=False)
+                embed_res.add_field(name="Username:", value=nick, inline=False)
+                embed_res.add_field(name="Gamemode:", value=nombre_modo, inline=False)
+                embed_res.add_field(name="Previous Rank:", value=prev_rank_legible, inline=False)
+                embed_res.add_field(name="Rank Earned:", value=rank_earned_legible, inline=False)
 
-        msg_discord = ""
-        if not canal_res:
-            msg_discord = "⚠️ No encontré un canal con `results` o `high-results` en el nombre."
-        else:
-            color_embed = discord.Color.gold() if es_high else COLOR_BLURPLE
-            avatar_ref = mc_uuid if (is_premium and mc_uuid) else nick
-            embed_res = discord.Embed(
-                title=f"{nick}'s Test Results 🏆",
-                color=color_embed,
-                timestamp=datetime.now(timezone.utc),
-            )
-            embed_res.set_thumbnail(
-                url=f"https://mc-heads.net/avatar/{quote(avatar_ref, safe='')}/128"
-            )
-            embed_res.add_field(name="Tester:", value=f"<@{self.tester_id}>", inline=False)
-            embed_res.add_field(name="Region:", value=region, inline=False)
-            embed_res.add_field(name="Username:", value=nick, inline=False)
-            embed_res.add_field(name="Gamemode:", value=nombre_modo, inline=False)
-            embed_res.add_field(name="Previous Rank:", value=prev_rank_legible, inline=False)
-            embed_res.add_field(name="Rank Earned:", value=rank_earned_legible, inline=False)
+                try:
+                    msg_pub = await canal_res.send(content=f"<@{self.user_id}>", embed=embed_res)
+                    for emoji in REACCIONES_RESULTADO:
+                        try:
+                            await msg_pub.add_reaction(emoji)
+                        except Exception:
+                            pass
+                    msg_discord = f"✅ Resultado publicado en {canal_res.mention}."
+                except discord.Forbidden:
+                    msg_discord = f"⚠️ No tengo permisos para enviar mensajes en {canal_res.mention}."
+                except Exception as e:
+                    msg_discord = f"⚠️ Error publicando en {canal_res.mention}: `{e}`"
 
-            try:
-                msg_pub = await canal_res.send(content=f"<@{self.user_id}>", embed=embed_res)
-                for emoji in REACCIONES_RESULTADO:
-                    try:
-                        await msg_pub.add_reaction(emoji)
-                    except Exception:
-                        pass
-                msg_discord = f"✅ Resultado publicado en {canal_res.mention}."
-            except discord.Forbidden:
-                msg_discord = f"⚠️ No tengo permisos para enviar mensajes en {canal_res.mention}."
-            except Exception as e:
-                msg_discord = f"⚠️ Error publicando en {canal_res.mention}: `{e}`"
-
-        # 4. Actualizar rol de Tier de esa modalidad (quita el anterior y asigna el nuevo)
+        # 4. Actualizar rol de Tier de esa modalidad (quita el anterior + Unranked y asigna el nuevo)
         miembro = guild.get_member(self.user_id)
         msg_rol = await actualizar_rol_tier_modalidad(guild, miembro, gamemode_id, tier_nuevo)
 
@@ -1792,6 +1802,53 @@ async def registro(ctx: commands.Context):
 
 
 @bot.command()
+async def settier(ctx: commands.Context, miembro: discord.Member = None, modalidad: str = None, tier: str = None):
+    """Actualiza el tier en la web y el rol en Discord sin publicar en #results ni #high-results."""
+    if not es_staff(ctx.author):
+        return await ctx.send("❌ Solo Owners/Administradores pueden usar `!settier`.")
+    if not miembro or not modalidad or not tier:
+        return await ctx.send("⚠️ Uso correcto: `!settier @usuario <modalidad> <tier>` (ej: `!settier @Herow uhc HT3`)")
+
+    modo_id, nombre_modo = detectar_modalidad(modalidad)
+    if not modo_id:
+        return await ctx.send(f"❌ Modalidad no reconocida (`{modalidad}`).")
+
+    tier_nuevo = tier.strip().upper()
+    if tier_nuevo not in TIERS_VALIDOS:
+        return await ctx.send(f"❌ Tier inválido (`{tier_nuevo}`). Usa uno entre **HT1** y **LT5**.")
+
+    perfil = await obtener_registro_supabase(miembro.id, refrescar_mojang=True)
+    if not perfil:
+        return await ctx.send(
+            f"⚠️ {miembro.mention} no tiene su cuenta verificada en `#registro`. Pídele que se registre primero."
+        )
+
+    web_ok, msg_web = await guardar_tier_supabase(
+        user_id=miembro.id,
+        nick=perfil["username"],
+        region=perfil["region"],
+        gamemode_id=modo_id,
+        tier_code=tier_nuevo,
+        mc_uuid=perfil.get("mc_uuid"),
+        is_premium=bool(perfil.get("is_premium")),
+    )
+    msg_rol = await actualizar_rol_tier_modalidad(ctx.guild, miembro, modo_id, tier_nuevo)
+
+    await enviar_log(
+        ctx.guild,
+        f"🛠️ Tier Asignado Manualmente — {nombre_modo}",
+        (
+            f"**Jugador:** {miembro.mention} (`{perfil['username']}` | `{perfil['region']}`)\n"
+            f"**Admin:** {ctx.author.mention}\n"
+            f"**Tier:** **{formatear_nombre_tier(tier_nuevo)}** (`{tier_nuevo}`)\n"
+            f"**Web:** {'Actualizada' if web_ok else 'Con advertencia'}"
+        ),
+        color=discord.Color.gold(),
+    )
+    await ctx.send(f"{msg_web}\n{msg_rol}")
+
+
+@bot.command()
 async def sincronizarnicks(ctx: commands.Context):
     """Fuerza la revisión de cambios de nick en Mojang para todas las cuentas Premium."""
     if not es_staff(ctx.author):
@@ -1983,7 +2040,7 @@ async def debug(ctx: commands.Context):
     perms = ctx.channel.permissions_for(guild.me)
 
     embed = discord.Embed(
-        title="🔧 Debug — bot-PvPPlayers",
+        title="🔧 Debug — PvP Players",
         color=discord.Color.purple(),
     )
     embed.add_field(
@@ -2008,7 +2065,7 @@ async def debug(ctx: commands.Context):
     )
     embed.add_field(
         name="Canal high-results",
-        value=f"✅ {ch_high.mention}" if ch_high else "❌ No encontrado",
+        value=f"✅ {ch_high.mention} (manual)" if ch_high else "ℹ️ Manual por Staff",
         inline=True,
     )
     embed.add_field(
