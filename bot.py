@@ -56,6 +56,7 @@ TIERS_VALIDOS = [
 ]
 
 HIGH_TIERS = {"HT3", "LT2", "MT2", "HT2", "LT1", "MT1", "HT1"}
+TIERS_HT3_PLUS = {"HT3", "LT2", "MT2", "HT2", "LT1", "MT1", "HT1"}
 REACCIONES_RESULTADO = ["👑", "🔥", "⚔️", "💀", "👏", "🎉"]
 
 intents = discord.Intents.default()
@@ -164,6 +165,19 @@ def obtener_limite_cola(channel_id: int) -> int:
 def extraer_tier_de_rol(nombre_rol: str) -> str | None:
     m = re.search(r"(?<![A-Z0-9])([HML]T[1-5])(?![A-Z0-9])", nombre_rol.upper())
     return m.group(1) if m else None
+
+
+def miembro_tiene_ht3_plus(member: discord.Member) -> list[str]:
+    """Devuelve los roles HT3+ que posee el miembro (ignorando roles de tester o ping)."""
+    encontrados = []
+    for rol in member.roles:
+        nombre = rol.name.lower()
+        if "tester" in nombre or "ping" in nombre:
+            continue
+        codigo = extraer_tier_de_rol(rol.name)
+        if codigo in TIERS_HT3_PLUS:
+            encontrados.append(rol.name)
+    return encontrados
 
 
 def rol_es_tier_de_modalidad(nombre_rol: str, gamemode_id: str) -> bool:
@@ -718,7 +732,7 @@ async def sincronizar_nicks_premium(guild_log: discord.Guild = None):
 
 
 async def registrar_o_actualizar_perfil(user_id: int, nick: str, region: str):
-    """Detecta automáticamente en Mojang si el nick es Premium o No-Premium y guarda/sincroniza."""
+    """Detecta automáticamente en Mojang si el nick es Premium o No-Premium y guarda de forma permanente."""
     if not SUPABASE_URL or not SUPABASE_KEY:
         return False, "⚠️ El bot no tiene configurado `SUPABASE_KEY` en Render.", False, nick, None
 
@@ -731,34 +745,7 @@ async def registrar_o_actualizar_perfil(user_id: int, nick: str, region: str):
 
     try:
         async with aiohttp.ClientSession(timeout=timeout) as session:
-            # 0. Bloquear si este Discord ya tiene una cuenta Premium vinculada
-            async with session.get(
-                f"{SUPABASE_URL}/rest/v1/discord_profiles"
-                f"?discord_id=eq.{discord_str}&select=username,region,mc_uuid,is_premium",
-                headers=headers_supabase(),
-            ) as resp:
-                if resp.status == 200:
-                    propios = await resp.json()
-                    if propios and propios[0].get("is_premium"):
-                        nick_act = propios[0].get("username", nick)
-                        uuid_act = propios[0].get("mc_uuid")
-                        return (
-                            False,
-                            f"🔒 Tu cuenta **Premium** ya está vinculada permanentemente como **`{nick_act}`**.\n"
-                            f"No puedes volver a registrarla; si cambias de nick en Minecraft, se actualizará sola en la web.\n"
-                            f"*(Si hubo un error al vincular tu cuenta, contacta al Staff).*",
-                            True,
-                            nick_act,
-                            uuid_act,
-                        )
-
-            # Detección automática contra Mojang
-            mc_uuid, nick_oficial = await consultar_mojang_por_nick(session, nick)
-            es_premium = bool(mc_uuid)
-            if es_premium:
-                nick = nick_oficial
-
-                # 0. Bloquear si este Discord ya tiene una cuenta vinculada (Premium o No-Premium)
+            # 0. Bloquear si este Discord ya tiene una cuenta vinculada (Premium o No-Premium)
             async with session.get(
                 f"{SUPABASE_URL}/rest/v1/discord_profiles"
                 f"?discord_id=eq.{discord_str}&select=username,region,mc_uuid,is_premium",
@@ -788,11 +775,34 @@ async def registrar_o_actualizar_perfil(user_id: int, nick: str, region: str):
                             False,
                             f"🔒 Ya tienes un registro activo como **`{nick_act}`** (`{region_act}`).\n"
                             f"{detalle_tipo}\n"
-                            f"*(Si cometiste un error al escribir tu nick, contacta al Staff para revisión).* ",
+                            f"*(Si cometiste un error al escribir tu nick, contacta al Staff para revisión).*",
                             es_prem_act,
                             nick_act,
                             uuid_act,
                         )
+
+            # Detección automática contra Mojang
+            mc_uuid, nick_oficial = await consultar_mojang_por_nick(session, nick)
+            es_premium = bool(mc_uuid)
+            if es_premium:
+                nick = nick_oficial
+
+                async with session.get(
+                    f"{SUPABASE_URL}/rest/v1/discord_profiles"
+                    f"?mc_uuid=eq.{quote(mc_uuid, safe='')}&select=discord_id,username",
+                    headers=headers_supabase(),
+                ) as resp:
+                    if resp.status == 200:
+                        filas_u = await resp.json()
+                        for f in filas_u:
+                            if f.get("discord_id") != discord_str:
+                                return (
+                                    False,
+                                    f"❌ La cuenta Premium **`{nick}`** ya está vinculada a otro usuario (<@{f['discord_id']}>).",
+                                    False,
+                                    nick,
+                                    None,
+                                )
 
             # 1. Verificar que otro Discord no tenga ese mismo nick en discord_profiles
             nick_esc = quote(escapar_ilike(nick), safe="")
@@ -846,7 +856,7 @@ async def registrar_o_actualizar_perfil(user_id: int, nick: str, region: str):
                         None,
                     )
 
-            # 3. Guardar o actualizar en discord_profiles
+            # 3. Guardar en discord_profiles
             ahora_iso = datetime.now(timezone.utc).isoformat()
             async with session.post(
                 f"{SUPABASE_URL}/rest/v1/discord_profiles?on_conflict=discord_id",
@@ -892,7 +902,7 @@ async def registrar_o_actualizar_perfil(user_id: int, nick: str, region: str):
         tipo_txt = (
             "Premium *(permanente • Auto-Sync activo)*"
             if es_premium
-            else "No-Premium *(actualizable desde registro)*"
+            else "No-Premium *(registro único y permanente)*"
         )
         return (
             True,
@@ -1233,6 +1243,22 @@ def embed_panel_registro(guild: discord.Guild = None) -> discord.Embed:
         color=COLOR_CARMESI,
     )
 
+
+def embed_panel_ht3() -> discord.Embed:
+    return discord.Embed(
+        title="👑 Solicitud de Test — HT3 o Superior",
+        description=(
+            "\u200b\n"
+            "Canal exclusivo para jugadores que ya cuentan con **cualquier rol HT3+** "
+            "(`HT3`, `LT2`, `MT2`, `HT2`, `LT1`, `MT1` o `HT1`) en alguna modalidad.\n\n"
+            "• **Requisitos:** tener al menos un rol HT3+ y cuenta verificada en `#registro`.\n"
+            "• **Proceso:** al enviar tu solicitud se abrirá una sala privada con Owners/Admins.\n"
+            "• **Publicación:** los resultados HT3+ se gestionan por administración y se reflejan en la web."
+        ),
+        color=discord.Color.gold(),
+    )
+
+
 def embed_waitlist_cerrada(
     modo_display: str, rol_tester: discord.Role | None, limite: int = LIMITE_COLA_DEFAULT
 ) -> discord.Embed:
@@ -1380,7 +1406,7 @@ def jugador_tiene_test_activo(guild: discord.Guild, user_id: int) -> discord.Tex
 
 
 # ==========================================
-# MODALES (REGISTRO Y ENTREGAR TIER)
+# MODALES (REGISTRO, ENTREGAR TIER Y HT3+)
 # ==========================================
 class RegistroModal(discord.ui.Modal, title="Verificar Cuenta (Registro Único)"):
     aviso_input = discord.ui.TextInput(
@@ -1589,6 +1615,97 @@ class EntregarTierModal(discord.ui.Modal, title="Entregar Tier"):
             pass
 
 
+class SolicitudHT3Modal(discord.ui.Modal, title="Solicitar Test HT3+"):
+    modalidad_input = discord.ui.TextInput(
+        label="Modalidad a evaluar",
+        placeholder="Ej: Crystal, Sword, NethPot, UHC, Axe...",
+        min_length=2,
+        max_length=30,
+        required=True,
+    )
+    horario_input = discord.ui.TextInput(
+        label="Disponibilidad / Zona horaria",
+        placeholder="Ej: Hoy 20:00 PET / Server practice",
+        min_length=3,
+        max_length=100,
+        required=True,
+    )
+
+    async def on_submit(self, interaction: discord.Interaction):
+        guild = interaction.guild
+        roles_ht3 = miembro_tiene_ht3_plus(interaction.user)
+        if not roles_ht3 and not es_staff(interaction.user):
+            return await interaction.response.send_message(
+                "❌ Ya no cumples con el requisito de tener un rol **HT3+**.",
+                ephemeral=True,
+            )
+
+        await interaction.response.defer(ephemeral=True)
+        modo_raw = self.modalidad_input.value.strip()
+        modo_id, modo_display = detectar_modalidad(modo_raw)
+        etiqueta_modo = modo_display or modo_raw
+        horario = self.horario_input.value.strip()
+
+        perfil = await obtener_registro_supabase(interaction.user.id, refrescar_mojang=True)
+        nick = perfil["username"] if perfil else interaction.user.display_name
+        region = perfil["region"] if perfil else "N/A"
+
+        roles_admins = [
+            r for r in guild.roles
+            if r.permissions.administrator or r.permissions.manage_guild
+        ]
+        overwrites = {
+            guild.default_role: discord.PermissionOverwrite(view_channel=False),
+            guild.me: discord.PermissionOverwrite(
+                view_channel=True, send_messages=True, manage_channels=True, embed_links=True
+            ),
+            interaction.user: discord.PermissionOverwrite(
+                view_channel=True, send_messages=True, read_message_history=True
+            ),
+        }
+        for rol in roles_admins[:5]:
+            overwrites[rol] = discord.PermissionOverwrite(
+                view_channel=True, send_messages=True, read_message_history=True
+            )
+
+        nombre_limpio = "".join(c for c in interaction.user.name.lower() if c.isalnum())[:12] or "player"
+        try:
+            canal_ht3 = await guild.create_text_channel(
+                name=f"ht3-{modo_id or 'req'}-{nombre_limpio}",
+                category=interaction.channel.category,
+                overwrites=overwrites,
+                reason=f"Solicitud HT3+ de {interaction.user}",
+            )
+        except discord.Forbidden:
+            return await interaction.followup.send(
+                "❌ No tengo permiso de **Gestionar canales** para crear la sala HT3+.",
+                ephemeral=True,
+            )
+
+        embed_ticket = discord.Embed(
+            title=f"👑 Solicitud HT3+ — {etiqueta_modo}",
+            description=(
+                "\u200b\n"
+                f"• **Jugador:** {interaction.user.mention}\n"
+                f"• **Nick / Región:** `{nick}` (`{region}`)\n"
+                f"• **Roles HT3+ actuales:** {', '.join(f'`{r}`' for r in roles_ht3) if roles_ht3 else '`Staff`'}\n"
+                f"• **Horario:** {horario}"
+            ),
+            color=discord.Color.gold(),
+        )
+        await canal_ht3.send(content=interaction.user.mention, embed=embed_ticket)
+        await enviar_log(
+            guild,
+            "👑 Nueva Solicitud HT3+",
+            f"**Jugador:** {interaction.user.mention} (`{nick}`)\n**Modalidad:** {etiqueta_modo}\n**Sala:** {canal_ht3.mention}",
+            color=discord.Color.gold(),
+        )
+        await interaction.followup.send(
+            f"✅ Solicitud enviada. Se abrió tu sala en {canal_ht3.mention}.",
+            ephemeral=True,
+        )
+
+
 # ==========================================
 # VISTAS PERSISTENTES (BOTONES LIMPIOS)
 # ==========================================
@@ -1615,7 +1732,7 @@ class RegistroView(discord.ui.View):
             return await interaction.response.send_message(
                 f"🔒 Ya tienes tu cuenta registrada como **`{perfil['username']}`** (`{perfil['region']}`).\n"
                 f"{extra}\n"
-                f"*(Si hubo un error en tu nick, pide ayuda al Staff).* ",
+                f"*(Si hubo un error en tu nick, pide ayuda al Staff).*",
                 ephemeral=True,
             )
         await interaction.response.send_modal(RegistroModal())
@@ -1636,7 +1753,7 @@ class RegistroView(discord.ui.View):
         nick = perfil["username"]
         region = perfil["region"]
         es_prem = bool(perfil.get("is_premium"))
-        tipo = "Premium *(permanente • Auto-Sync activo)*" if es_prem else "No-Premium"
+        tipo = "Premium *(permanente • Auto-Sync activo)*" if es_prem else "No-Premium *(permanente)*"
         avatar_ref = perfil["mc_uuid"] if (es_prem and perfil.get("mc_uuid")) else nick
 
         embed = discord.Embed(
@@ -1651,6 +1768,25 @@ class RegistroView(discord.ui.View):
         )
         embed.set_thumbnail(url=f"https://mc-heads.net/avatar/{quote(avatar_ref, safe='')}/128")
         await interaction.followup.send(embed=embed, ephemeral=True)
+
+
+class SolicitudHT3View(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(
+        label="Solicitar Test HT3+",
+        style=discord.ButtonStyle.primary,
+        custom_id="ht3_solicitar",
+    )
+    async def solicitar(self, interaction: discord.Interaction, button: discord.ui.Button):
+        roles_ht3 = miembro_tiene_ht3_plus(interaction.user)
+        if not roles_ht3 and not es_staff(interaction.user):
+            return await interaction.response.send_message(
+                "🔒 Este canal es exclusivo para usuarios que ya tienen al menos un rol **HT3+** en alguna modalidad.",
+                ephemeral=True,
+            )
+        await interaction.response.send_modal(SolicitudHT3Modal())
 
 
 class WaitlistView(discord.ui.View):
@@ -2272,6 +2408,18 @@ async def registro(ctx: commands.Context):
 
 
 @bot.command()
+async def panelht3(ctx: commands.Context):
+    """Publica el panel exclusivo para solicitudes de test HT3+."""
+    if not es_staff(ctx.author):
+        return await ctx.send("❌ No tienes permisos para usar `!panelht3`.")
+    try:
+        await ctx.message.delete()
+    except Exception:
+        pass
+    await ctx.channel.send(embed=embed_panel_ht3(), view=SolicitudHT3View())
+
+
+@bot.command()
 async def settier(ctx: commands.Context, miembro: discord.Member = None, modalidad: str = None, tier: str = None):
     """Actualiza el tier en la web y el rol en Discord sin publicar en #results ni #high-results."""
     if not es_staff(ctx.author):
@@ -2761,6 +2909,7 @@ async def on_ready():
         bot.add_view(WaitlistView())
         bot.add_view(TesterQueueView())
         bot.add_view(TestChannelView())
+        bot.add_view(SolicitudHT3View())
         bot.views_loaded = True
 
     await bot.change_presence(
