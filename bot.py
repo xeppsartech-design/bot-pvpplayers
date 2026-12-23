@@ -1627,13 +1627,6 @@ class SolicitudHT3Modal(discord.ui.Modal, title="Solicitar Test HT3+"):
         max_length=30,
         required=True,
     )
-    horario_input = discord.ui.TextInput(
-        label="Disponibilidad / Zona horaria",
-        placeholder="Ej: Hoy 20:00 PET / Server practice",
-        min_length=3,
-        max_length=100,
-        required=True,
-    )
 
     async def on_submit(self, interaction: discord.Interaction):
         guild = interaction.guild
@@ -1649,7 +1642,6 @@ class SolicitudHT3Modal(discord.ui.Modal, title="Solicitar Test HT3+"):
         modo_raw = self.modalidad_input.value.strip()
         modo_id, modo_display = detectar_modalidad(modo_raw)
         etiqueta_modo = modo_display or modo_raw
-        horario = self.horario_input.value.strip()
 
         perfil = await obtener_registro_supabase(interaction.user.id, refrescar_mojang=True)
         nick = perfil["username"] if perfil else interaction.user.display_name
@@ -1693,8 +1685,7 @@ class SolicitudHT3Modal(discord.ui.Modal, title="Solicitar Test HT3+"):
                 "\u200b\n"
                 f"• **Jugador:** {interaction.user.mention}\n"
                 f"• **Nick / Región:** `{nick}` (`{region}`)\n"
-                f"• **Roles MT3+ actuales:** {', '.join(f'`{r}`' for r in roles_ht3)}\n"
-                f"• **Horario:** {horario}"
+                f"• **Roles MT3+ actuales:** {', '.join(f'`{r}`' for r in roles_ht3)}"
             ),
             color=discord.Color.gold(),
         )
