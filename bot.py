@@ -24,7 +24,7 @@ LIMITE_COLA_DEFAULT = 20
 COOLDOWN_NORMAL_HORAS = 72
 COOLDOWN_AFK_HORAS = 6
 COOLDOWN_HT3_HORAS = 168
-SYNC_PREMIUM_HORAS = 6
+SYNC_PREMIUM_HORAS = 1
 
 COLOR_CARMESI = discord.Color.from_rgb(237, 28, 64)
 COLOR_ACTIVO = discord.Color.from_rgb(46, 204, 113)
@@ -2241,6 +2241,51 @@ async def sincronizarnicks(ctx: commands.Context):
         return await aviso.edit(content=f"✅ Revisión lista (**{revisados}** cuenta(s) Premium). Todos al día.")
     detalle = "\n".join(f"• `{v}` → **`{n}`**" for v, n, _ in cambios)
     await aviso.edit(content=f"✅ Se actualizaron **{len(cambios)}** nick(s) Premium:\n{detalle}")
+
+
+@bot.command()
+async def vincularpremium(ctx: commands.Context):
+    if not es_staff(ctx.author):
+        return await ctx.send("❌ Solo Staff puede usar `!vincularpremium`.")
+    if not SUPABASE_URL or not SUPABASE_KEY:
+        return await ctx.send("⚠️ Falta configurar `SUPABASE_KEY`.")
+    aviso = await ctx.send("🔍 Buscando cuentas Premium sin UUID en la base de datos...")
+    vinculados = revisados = 0
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=180)) as session:
+            async with session.get(
+                f"{SUPABASE_URL}/rest/v1/players?mc_uuid=is.null&select=id,username,discord_id",
+                headers=headers_supabase(),
+            ) as resp:
+                if resp.status != 200:
+                    return await aviso.edit(content=f"⚠️ Error leyendo `players` ({resp.status}).")
+                filas = await resp.json()
+
+            for fila in filas:
+                nick = (fila.get("username") or "").strip()
+                if not nick:
+                    continue
+                revisados += 1
+                mc_uuid, nick_oficial = await consultar_mojang_por_nick(session, nick)
+                if mc_uuid:
+                    async with session.patch(
+                        f"{SUPABASE_URL}/rest/v1/players?id=eq.{fila['id']}",
+                        headers=headers_supabase(prefer="return=representation"),
+                        json={"username": nick_oficial, "mc_uuid": mc_uuid, "is_premium": True},
+                    ) as r_upd:
+                        if r_upd.status in (200, 201, 204):
+                            vinculados += 1
+                    if fila.get("discord_id"):
+                        await session.patch(
+                            f"{SUPABASE_URL}/rest/v1/discord_profiles?discord_id=eq.{fila['discord_id']}",
+                            headers=headers_supabase(),
+                            json={"username": nick_oficial, "mc_uuid": mc_uuid, "is_premium": True},
+                        )
+                await asyncio.sleep(0.6)
+
+        await aviso.edit(content=f"✅ Escaneo terminado: **{revisados}** jugadores revisados, **{vinculados}** cuenta(s) Premium vinculadas al Auto-Sync.")
+    except Exception as e:
+        await aviso.edit(content=f"⚠️ Error vinculando cuentas: `{e}`")
 
 
 @bot.command()
