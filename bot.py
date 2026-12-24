@@ -55,6 +55,7 @@ TIERS_VALIDOS = [
 ]
 
 HIGH_TIERS = {"HT3", "LT2", "MT2", "HT2", "LT1", "MT1", "HT1"}
+TIERS_MAX_WAITLIST = {"LT5", "MT5", "HT5", "LT4", "MT4", "HT4", "LT3", "MT3"}
 TIERS_REQUISITO_HT3 = {"MT3", "HT3", "LT2", "MT2", "HT2", "LT1", "MT1", "HT1"}
 REACCIONES_RESULTADO = ["👑", "🔥", "⚔️", "💀", "👏", "🎉"]
 
@@ -1140,26 +1141,45 @@ class RegistroModal(discord.ui.Modal, title="Verificar Cuenta"):
         else:
             await interaction.followup.send(mensaje, ephemeral=True)
 
-
 class EntregarTierModal(discord.ui.Modal, title="Entregar Tier"):
     tier_input = discord.ui.TextInput(
-        label="Tier obtenido (LT5 hasta LT3; HT3+ Admin)", placeholder="Ej: LT5, MT4, HT4, LT3...", min_length=3, max_length=4, required=True,
+        label="Tier obtenido (LT5 hasta MT3; HT3+ Admin)",
+        placeholder="Ej: LT5, HT4, LT3, MT3...",
+        min_length=3,
+        max_length=4,
+        required=True,
     )
     prev_input = discord.ui.TextInput(
-        label="Previous Rank (opcional, vacío = automático)", placeholder="Déjalo vacío para leerlo de la web", required=False, max_length=10,
+        label="Previous Rank (opcional, vacío = automático)",
+        placeholder="Déjalo vacío para leerlo de la web",
+        required=False,
+        max_length=10,
     )
 
     def __init__(self, user_id: int, tester_id: int, gamemode_id: str, nick: str, region: str):
         super().__init__()
-        self.user_id, self.tester_id, self.gamemode_id, self.nick, self.region = user_id, tester_id, gamemode_id, nick, region
+        self.user_id = user_id
+        self.tester_id = tester_id
+        self.gamemode_id = gamemode_id
+        self.nick = nick
+        self.region = region
 
     async def on_submit(self, interaction: discord.Interaction):
         tier_nuevo = self.tier_input.value.strip().upper()
         tier_ant_manual = self.prev_input.value.strip().upper()
+
         if tier_nuevo not in TIERS_VALIDOS:
-            return await interaction.response.send_message(f"❌ Tier inválido (`{tier_nuevo}`). Usa uno entre **HT1** y **LT5**.", ephemeral=True)
-        if tier_nuevo in HIGH_TIERS and not es_staff(interaction.user):
-            return await interaction.response.send_message("❌ Los tiers **HT3 o superiores** se evalúan en la sala de **High Test HT3+**.", ephemeral=True)
+            return await interaction.response.send_message(
+                f"❌ Tier inválido (`{tier_nuevo}`). Usa uno entre **LT5** y **MT3**.",
+                ephemeral=True,
+            )
+
+        if tier_nuevo not in TIERS_MAX_WAITLIST and not es_staff(interaction.user):
+            return await interaction.response.send_message(
+                "❌ En waitlists normales solo puedes asignar desde **LT5 hasta MT3**. "
+                "Los tiers **HT3 o superiores** se evalúan en la sala **HT3+** o por Staff.",
+                ephemeral=True,
+            )
 
         await interaction.response.defer(ephemeral=True)
         guild = interaction.guild
@@ -1240,7 +1260,6 @@ class EntregarTierModal(discord.ui.Modal, title="Entregar Tier"):
             await canal_test.delete(reason="Test finalizado")
         except Exception:
             pass
-
 
 class EntregarTierHT3Modal(discord.ui.Modal, title="Entregar Tier — High Test HT3+"):
     tier_input = discord.ui.TextInput(
