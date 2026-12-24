@@ -1311,6 +1311,12 @@ class EntregarTierHT3Modal(discord.ui.Modal, title="Entregar Tier — High Test 
         if not guild:
             return await interaction.response.send_message("❌ Error de servidor.", ephemeral=True)
 
+        if interaction.user.id == self.user_id:
+            return await interaction.response.send_message(
+                "❌ No puedes entregarte un tier a ti mismo en tu propio High Test HT3+. Debe evaluarte otro Tester.",
+                ephemeral=True,
+            )
+
         roles_tester = obtener_roles_tester_modalidad(guild, self.gamemode_id)
         if not es_staff(interaction.user) and not any(r in interaction.user.roles for r in roles_tester):
             return await interaction.response.send_message(
@@ -1406,7 +1412,6 @@ class EntregarTierHT3Modal(discord.ui.Modal, title="Entregar Tier — High Test 
         except Exception:
             pass
 
-
 # ==========================================
 # VISTAS PERSISTENTES Y MENÚ HT3+
 # ==========================================
@@ -1447,6 +1452,12 @@ class HT3ChannelView(discord.ui.View):
             return await interaction.response.send_message("❌ No encontré los datos de este ticket HT3+.", ephemeral=True)
 
         user_id, slug_modo = int(topic["uid"]), topic.get("mode", "")
+        if interaction.user.id == user_id:
+            return await interaction.response.send_message(
+                "❌ No puedes evaluarte ni subirte el tier en tu propio ticket HT3+. Debe atenderte otro Tester.",
+                ephemeral=True,
+            )
+
         roles_tester = obtener_roles_tester_modalidad(interaction.guild, slug_modo)
         if not es_staff(interaction.user) and not any(r in interaction.user.roles for r in roles_tester):
             return await interaction.response.send_message("❌ Solo un Tester de esta modalidad o Staff puede entregar el tier.", ephemeral=True)
@@ -1462,6 +1473,12 @@ class HT3ChannelView(discord.ui.View):
             return await interaction.response.send_message("❌ No encontré los datos de este ticket HT3+.", ephemeral=True)
 
         user_id, slug_modo = int(topic["uid"]), topic.get("mode", "ht3")
+        if interaction.user.id == user_id:
+            return await interaction.response.send_message(
+                "❌ No puedes cerrar tu propio ticket HT3+. Debe cerrarlo otro Tester.",
+                ephemeral=True,
+            )
+
         nombre_modo = MODOS_SUPABASE.get(slug_modo, slug_modo.upper())
         roles_tester = obtener_roles_tester_modalidad(interaction.guild, slug_modo)
         if not es_staff(interaction.user) and not any(r in interaction.user.roles for r in roles_tester):
@@ -1490,6 +1507,12 @@ class HT3ChannelView(discord.ui.View):
         topic = parsear_topic(interaction.channel.topic)
         slug_modo = topic.get("mode", "ht3")
         user_id = int(topic["uid"]) if topic.get("uid", "").isdigit() else None
+        if user_id and interaction.user.id == user_id:
+            return await interaction.response.send_message(
+                "❌ No puedes cancelar tu propio ticket HT3+ ni borrarte el cooldown. Debe hacerlo otro Tester.",
+                ephemeral=True,
+            )
+
         roles_tester = obtener_roles_tester_modalidad(interaction.guild, slug_modo)
         if not es_staff(interaction.user) and not any(r in interaction.user.roles for r in roles_tester):
             return await interaction.response.send_message("❌ Solo un Tester de esta modalidad o Staff puede cancelar este ticket.", ephemeral=True)
