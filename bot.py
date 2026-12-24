@@ -679,22 +679,27 @@ async def registrar_o_actualizar_perfil(user_id: int, nick: str, region: str):
                 f"{SUPABASE_URL}/rest/v1/discord_profiles?discord_id=eq.{discord_str}&select=username,region,mc_uuid,is_premium",
                 headers=headers_supabase(),
             ) as resp:
-                if resp.status == 200:
-                    propios = await resp.json()
-                    if propios:
-                        p = propios[0]
-                        es_prem_act = bool(p.get("is_premium"))
-                        detalle_tipo = (
-                            "Tu cuenta **Premium** ya está vinculada permanentemente.\nSi cambias de nick en Minecraft, se actualizará sola en la web."
-                            if es_prem_act
-                            else "Tu cuenta **No-Premium** ya quedó registrada de forma permanente.\nNo puedes volver a rellenar el formulario para cambiarla."
-                        )
-                        return (
-                            False,
-                            f"🔒 Ya tienes un registro activo como **`{p.get('username', nick)}`** (`{p.get('region', region)}`).\n"
-                            f"{detalle_tipo}\n*(Si cometiste un error al escribir tu nick, contacta al Staff para revisión).*",
-                            es_prem_act, p.get("username", nick), p.get("mc_uuid"),
-                        )
+                if resp.status != 200:
+                    return (
+                        False,
+                        f"⚠️ No pude verificar tu registro previo ({resp.status}). Intenta de nuevo en unos segundos.",
+                        False, nick, None,
+                    )
+                propios = await resp.json()
+                if propios:
+                    p = propios[0]
+                    es_prem_act = bool(p.get("is_premium"))
+                    detalle_tipo = (
+                        "Tu cuenta **Premium** ya está vinculada permanentemente.\nSi cambias de nick en Minecraft, se actualizará sola en la web."
+                        if es_prem_act
+                        else "Tu cuenta **No-Premium** ya quedó registrada de forma permanente.\nNo puedes volver a rellenar el formulario para cambiarla."
+                    )
+                    return (
+                        False,
+                        f"🔒 Ya tienes un registro activo como **`{p.get('username', nick)}`** (`{p.get('region', region)}`).\n"
+                        f"{detalle_tipo}\n*(Si cometiste un error al escribir tu nick, contacta al Staff para revisión).*",
+                        es_prem_act, p.get("username", nick), p.get("mc_uuid"),
+                    )
 
             mc_uuid, nick_oficial = await consultar_mojang_por_nick(session, nick)
             es_premium = bool(mc_uuid)
