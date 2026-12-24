@@ -47,11 +47,8 @@ MODOS_SUPABASE = {codigo: nombre for codigo, nombre, _ in MODOS_CONFIG}
 ORDEN_MODOS = [codigo for codigo, _, _ in MODOS_CONFIG]
 
 TIERS_VALIDOS = [
-    "HT1", "MT1", "LT1",
-    "HT2", "MT2", "LT2",
-    "HT3", "MT3", "LT3",
-    "HT4", "MT4", "LT4",
-    "HT5", "MT5", "LT5",
+    "HT1", "MT1", "LT1", "HT2", "MT2", "LT2",
+    "HT3", "MT3", "LT3", "HT4", "MT4", "LT4", "HT5", "MT5", "LT5",
 ]
 
 HIGH_TIERS = {"HT3", "LT2", "MT2", "HT2", "LT1", "MT1", "HT1"}
@@ -70,12 +67,8 @@ bot = commands.Bot(command_prefix="!", intents=intents, help_command=None)
 # ESTADO EN MEMORIA + PERSISTENCIA (#bot-db)
 # ==========================================
 db_data = {
-    "tester_roles": {},
-    "ping_roles": {},
-    "queue_limits": {},
-    "cooldowns": {},
-    "banned": {},
-    "active_queues": {},
+    "tester_roles": {}, "ping_roles": {}, "queue_limits": {},
+    "cooldowns": {}, "banned": {}, "active_queues": {},
 }
 
 waitlists_abiertas = {}
@@ -127,6 +120,19 @@ def obtener_roles_tester_modalidad(guild: discord.Guild, gamemode_id: str) -> li
     if rol_auto:
         roles_map[rol_auto.id] = rol_auto
     return list(roles_map.values())
+
+
+def obtener_roles_supervision_ht3(guild: discord.Guild) -> list[discord.Role]:
+    if not guild:
+        return []
+    patron_supervision = re.compile(
+        r"\b(owner|sr\.?\s*mod|sr\.?\s*moderador|moderador|mod)\b",
+        re.IGNORECASE,
+    )
+    return [
+        rol for rol in guild.roles
+        if not rol.is_default() and not rol.managed and patron_supervision.search(rol.name)
+    ]
 
 
 def buscar_rol_ping_auto(guild: discord.Guild, gamemode_id: str):
@@ -1110,17 +1116,11 @@ def jugador_tiene_test_activo(guild: discord.Guild, user_id: int) -> discord.Tex
 class RegistroModal(discord.ui.Modal, title="Verificar Cuenta"):
     nick_input = discord.ui.TextInput(
         label="Username exacto de Minecraft (sin espacios)",
-        placeholder="Ej: Notch",
-        min_length=2,
-        max_length=20,
-        required=True,
+        placeholder="Ej: Notch", min_length=2, max_length=20, required=True,
     )
     region_input = discord.ui.TextInput(
         label="Región (SA, NA, EU, AS, OC)",
-        placeholder="Ej: SA",
-        min_length=2,
-        max_length=10,
-        required=True,
+        placeholder="Ej: SA", min_length=2, max_length=10, required=True,
     )
 
     async def on_submit(self, interaction: discord.Interaction):
@@ -1136,11 +1136,7 @@ class RegistroModal(discord.ui.Modal, title="Verificar Cuenta"):
         )
         if ok:
             avatar_ref = mc_uuid if (es_premium and mc_uuid) else nick_final
-            embed = discord.Embed(
-                title="Cuenta Verificada",
-                description=f"\u200b\n{mensaje}",
-                color=COLOR_ACTIVO,
-            )
+            embed = discord.Embed(title="Cuenta Verificada", description=f"\u200b\n{mensaje}", color=COLOR_ACTIVO)
             embed.set_thumbnail(url=f"https://mc-heads.net/avatar/{quote(avatar_ref, safe='')}/128")
             await interaction.followup.send(embed=embed, ephemeral=True)
         else:
@@ -1150,19 +1146,13 @@ class RegistroModal(discord.ui.Modal, title="Verificar Cuenta"):
 class ConfirmarTierModal(discord.ui.Modal, title="Confirmar Tier"):
     prev_input = discord.ui.TextInput(
         label="Previous Rank (opcional, vacío = automático)",
-        placeholder="Déjalo vacío para leerlo de la web",
-        required=False,
-        max_length=10,
+        placeholder="Déjalo vacío para leerlo de la web", required=False, max_length=10,
     )
 
     def __init__(self, user_id: int, tester_id: int, gamemode_id: str, nick: str, region: str, tier_nuevo: str):
         super().__init__(title=f"Entregar Tier — {tier_nuevo}")
-        self.user_id = user_id
-        self.tester_id = tester_id
-        self.gamemode_id = gamemode_id
-        self.nick = nick
-        self.region = region
-        self.tier_nuevo = tier_nuevo
+        self.user_id, self.tester_id, self.gamemode_id = user_id, tester_id, gamemode_id
+        self.nick, self.region, self.tier_nuevo = nick, region, tier_nuevo
 
     async def on_submit(self, interaction: discord.Interaction):
         tier_nuevo = self.tier_nuevo
@@ -1204,11 +1194,7 @@ class ConfirmarTierModal(discord.ui.Modal, title="Confirmar Tier"):
             msg_discord = "⚠️ No encontré el canal `#results` en el servidor."
         else:
             avatar_ref = mc_uuid if (is_premium and mc_uuid) else nick
-            embed_res = discord.Embed(
-                title=f"{nick}'s Test Results 🏆",
-                color=COLOR_BLURPLE,
-                timestamp=datetime.now(timezone.utc),
-            )
+            embed_res = discord.Embed(title=f"{nick}'s Test Results 🏆", color=COLOR_BLURPLE, timestamp=datetime.now(timezone.utc))
             embed_res.set_thumbnail(url=f"https://mc-heads.net/avatar/{quote(avatar_ref, safe='')}/128")
             embed_res.add_field(name="Tester:", value=f"<@{self.tester_id}>", inline=False)
             embed_res.add_field(name="Region:", value=region, inline=False)
@@ -1253,27 +1239,14 @@ class ConfirmarTierModal(discord.ui.Modal, title="Confirmar Tier"):
 class SeleccionTierWaitlistSelect(discord.ui.Select):
     def __init__(self, info: dict):
         self.info = info
-        options = [
-            discord.SelectOption(label=tier, value=tier, description=formatear_nombre_tier(tier))
-            for tier in TIERS_WAITLIST_SELECT
-        ]
-        super().__init__(
-            placeholder="Elige el tier (LT5 hasta MT3)...",
-            min_values=1,
-            max_values=1,
-            options=options,
-        )
+        options = [discord.SelectOption(label=tier, value=tier, description=formatear_nombre_tier(tier)) for tier in TIERS_WAITLIST_SELECT]
+        super().__init__(placeholder="Elige el tier (LT5 hasta MT3)...", min_values=1, max_values=1, options=options)
 
     async def callback(self, interaction: discord.Interaction):
-        tier_elegido = self.values[0]
         await interaction.response.send_modal(
             ConfirmarTierModal(
-                user_id=self.info["user_id"],
-                tester_id=interaction.user.id,
-                gamemode_id=self.info["mode"],
-                nick=self.info.get("nick", ""),
-                region=self.info.get("region", ""),
-                tier_nuevo=tier_elegido,
+                user_id=self.info["user_id"], tester_id=interaction.user.id, gamemode_id=self.info["mode"],
+                nick=self.info.get("nick", ""), region=self.info.get("region", ""), tier_nuevo=self.values[0],
             )
         )
 
@@ -1374,8 +1347,7 @@ class EntregarTierHT3Modal(discord.ui.Modal, title="Entregar Tier — High Test 
         else:
             try:
                 msg_pub = await canal_high.send(
-                    content=mensaje_high,
-                    allowed_mentions=discord.AllowedMentions(users=True, roles=True),
+                    content=mensaje_high, allowed_mentions=discord.AllowedMentions(users=True, roles=True),
                 )
                 for emoji in REACCIONES_RESULTADO:
                     try:
@@ -1411,6 +1383,7 @@ class EntregarTierHT3Modal(discord.ui.Modal, title="Entregar Tier — High Test 
             await canal_ht3.delete(reason="High Test HT3+ finalizado")
         except Exception:
             pass
+
 
 # ==========================================
 # VISTAS PERSISTENTES Y MENÚ HT3+
@@ -1580,13 +1553,13 @@ class SeleccionModalidadHT3Select(discord.ui.Select):
             avatar_ref = (perfil["mc_uuid"] if (es_prem and perfil.get("mc_uuid")) else nick) if perfil else ""
 
             roles_tester_modo = obtener_roles_tester_modalidad(guild, slug_modo)
-            roles_admins = [r for r in guild.roles if r.permissions.administrator or r.permissions.manage_guild]
+            roles_supervision = obtener_roles_supervision_ht3(guild)
             overwrites = {
                 guild.default_role: discord.PermissionOverwrite(view_channel=False),
                 guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, manage_channels=True, embed_links=True, read_message_history=True),
                 interaction.user: discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True),
             }
-            for rol in roles_admins[:5] + roles_tester_modo:
+            for rol in list({r.id: r for r in (roles_supervision + roles_tester_modo)}.values()):
                 overwrites[rol] = discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True)
 
             categoria = guild.get_channel(self.categoria_id) if self.categoria_id else interaction.channel.category
@@ -1595,8 +1568,7 @@ class SeleccionModalidadHT3Select(discord.ui.Select):
             try:
                 canal_ht3 = await guild.create_text_channel(
                     name=f"ht3-{slug_modo}-{nombre_limpio}",
-                    category=categoria,
-                    overwrites=overwrites,
+                    category=categoria, overwrites=overwrites,
                     topic=construir_topic({"uid": user_id, "mode": slug_modo}),
                     reason=f"Solicitud HT3+ ({gm_display}) de {interaction.user}",
                 )
@@ -1950,8 +1922,7 @@ class TestChannelView(discord.ui.View):
             return await interaction.response.send_message("❌ Solo el Tester asignado puede entregar el tier.", ephemeral=True)
         await interaction.response.send_message(
             "Selecciona el tier obtenido en la waitlist (**LT5** hasta **MT3**):",
-            view=SeleccionTierWaitlistView(info),
-            ephemeral=True,
+            view=SeleccionTierWaitlistView(info), ephemeral=True,
         )
 
     @discord.ui.button(label="AFK (6h)", style=discord.ButtonStyle.secondary, custom_id="test_afk")
@@ -2398,22 +2369,10 @@ async def debug(ctx: commands.Context):
     embed.add_field(name="Rol High Results", value=f"👑 {rol_high.mention}" if rol_high else "ℹ️ Sin rol", inline=True)
     embed.add_field(name="Modalidad", value=f"✅ {modo_display}" if modo_id else "❌ No detectada", inline=True)
     embed.add_field(name="Canal registro", value=f"✅ {ch_reg.mention}" if ch_reg else "⚠️ Crea `#registro`", inline=True)
-    embed.add_field(
-        name="Canales Results",
-        value=f"Results: {ch_res.mention if ch_res else '❌'}\nHigh: {ch_high.mention if ch_high else '❌ Crea `#high-results`'}",
-        inline=True,
-    )
-    embed.add_field(
-        name="Supabase & Auto-Sync",
-        value=f"DB: {'✅' if (SUPABASE_URL and SUPABASE_KEY) else '❌'} | Sync: {'✅' if sincronizar_premium_loop.is_running() else '⚠️'} ({SYNC_PREMIUM_HORAS}h)",
-        inline=True,
-    )
+    embed.add_field(name="Canales Results", value=f"Results: {ch_res.mention if ch_res else '❌'}\nHigh: {ch_high.mention if ch_high else '❌ Crea `#high-results`'}", inline=True)
+    embed.add_field(name="Supabase & Auto-Sync", value=f"DB: {'✅' if (SUPABASE_URL and SUPABASE_KEY) else '❌'} | Sync: {'✅' if sincronizar_premium_loop.is_running() else '⚠️'} ({SYNC_PREMIUM_HORAS}h)", inline=True)
     embed.add_field(name="Blacklist / Colas", value=f"Baneados: `{len(db_data['banned'])}` | Abiertas: `{len(waitlists_abiertas)}`", inline=True)
-    embed.add_field(
-        name="Permisos Bot",
-        value=f"Canales: {'✅' if perms.manage_channels else '❌'} | Roles: {'✅' if perms.manage_roles else '❌'} | Reacciones: {'✅' if perms.add_reactions else '❌'}",
-        inline=False,
-    )
+    embed.add_field(name="Permisos Bot", value=f"Canales: {'✅' if perms.manage_channels else '❌'} | Roles: {'✅' if perms.manage_roles else '❌'} | Reacciones: {'✅' if perms.add_reactions else '❌'}", inline=False)
     await ctx.send(embed=embed)
 
 
