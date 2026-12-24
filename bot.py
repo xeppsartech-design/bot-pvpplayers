@@ -1360,29 +1360,27 @@ class RegistroView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
 
-    @discord.ui.button(label="Verificar Cuenta", style=discord.ButtonStyle.primary, custom_id="reg_abrir_modal")
+    @discord.ui.button(
+        label="Verificar Cuenta",
+        style=discord.ButtonStyle.primary,
+        custom_id="reg_abrir_modal",
+    )
     async def abrir_registro(self, interaction: discord.Interaction, button: discord.ui.Button):
-        perfil = await obtener_registro_supabase(interaction.user.id, refrescar_mojang=False, timeout_seg=2.5)
-        if perfil:
-            es_prem = bool(perfil.get("is_premium"))
-            extra = (
-                "Si cambias de nick en Mojang, se actualizará solo en la web."
-                if es_prem
-                else "Las cuentas No-Premium tampoco pueden re-registrarse."
-            )
-            return await interaction.response.send_message(
-                f"🔒 Ya tienes tu cuenta registrada como **`{perfil['username']}`** (`{perfil['region']}`).\n"
-                f"{extra}\n*(Si hubo un error en tu nick, pide ayuda al Staff).*",
-                ephemeral=True,
-            )
         await interaction.response.send_modal(RegistroModal())
 
-    @discord.ui.button(label="Ver Perfil", style=discord.ButtonStyle.primary, custom_id="reg_ver_perfil")
+    @discord.ui.button(
+        label="Ver Perfil",
+        style=discord.ButtonStyle.primary,
+        custom_id="reg_ver_perfil",
+    )
     async def ver_perfil(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer(ephemeral=True)
         perfil = await obtener_registro_supabase(interaction.user.id, refrescar_mojang=True)
         if not perfil:
-            return await interaction.followup.send("ℹ️ Todavía no has verificado tu cuenta. Pulsa **Verificar Cuenta** para empezar.", ephemeral=True)
+            return await interaction.followup.send(
+                "ℹ️ Todavía no has verificado tu cuenta. Pulsa **Verificar Cuenta** para empezar.",
+                ephemeral=True,
+            )
         nick, region, es_prem = perfil["username"], perfil["region"], bool(perfil.get("is_premium"))
         tipo = "Premium *(permanente • Auto-Sync activo)*" if es_prem else "No-Premium *(permanente)*"
         avatar_ref = perfil["mc_uuid"] if (es_prem and perfil.get("mc_uuid")) else nick
