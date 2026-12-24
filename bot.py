@@ -55,7 +55,7 @@ TIERS_VALIDOS = [
 ]
 
 HIGH_TIERS = {"HT3", "LT2", "MT2", "HT2", "LT1", "MT1", "HT1"}
-TIERS_REQUISITO_HT3 = {"MT3", "HT3", "LT2", "MT2", "HT2", "LT1", "MT1", "HT1"}
+TIERS_REQUISITO_HT3 = {"LT3", "MT3", "HT3", "LT2", "MT2", "HT2", "LT1", "MT1", "HT1"}
 TIERS_WAITLIST_SELECT = ["LT5", "MT5", "HT5", "LT4", "MT4", "HT4", "LT3", "MT3"]
 REACCIONES_RESULTADO = ["👑", "🔥", "⚔️", "💀", "👏", "🎉"]
 
@@ -991,10 +991,10 @@ def embed_panel_ht3() -> discord.Embed:
         title="👑 Solicitud de Test — HT3 o Superior",
         description=(
             "\u200b\n"
-            "Canal exclusivo para jugadores que ya cuentan con **cualquier rol MT3 o superior** "
-            "(`MT3`, `HT3`, `LT2`, `MT2`, `HT2`, `LT1`, `MT1` o `HT1`) en alguna modalidad.\n\n"
-            "• **Requisitos:** tener al menos un rol **MT3+** y cuenta verificada en `#registro`.\n"
-            "• **Proceso:** pulsa el botón y selecciona en el menú la modalidad donde tienes **MT3+** para abrir tu sala privada.\n"
+            "Canal exclusivo para jugadores que ya cuentan con **cualquier rol LT3 o superior** "
+            "(`LT3`, `MT3`, `HT3`, `LT2`, `MT2`, `HT2`, `LT1`, `MT1` o `HT1`) en alguna modalidad.\n\n"
+            "• **Requisitos:** tener al menos un rol **LT3+** y cuenta verificada en `#registro`.\n"
+            "• **Proceso:** pulsa el botón y selecciona en el menú la modalidad donde tienes **LT3+** para abrir tu sala privada.\n"
             "⚠️ **ADVERTENCIA (1 SOLA MODALIDAD):** solo puedes escoger un **High Test HT3+** de **una sola modalidad**. "
             "Al abrirse tu sala se activará un **cooldown de 1 semana** y **NO podrás pedir test HT3+ de ninguna otra modalidad** hasta cumplirlo.\n"
             "• **Publicación:** al finalizar el test, el resultado se publica automáticamente en **High Results** y se refleja en la web."
@@ -1286,8 +1286,8 @@ class SeleccionTierWaitlistView(discord.ui.View):
 
 class EntregarTierHT3Modal(discord.ui.Modal, title="Entregar Tier — High Test HT3+"):
     tier_input = discord.ui.TextInput(
-        label="Tier asignado (solo MT3 hasta HT1)",
-        placeholder="Ej: MT3, HT3, LT2, MT2, HT2, LT1, MT1, HT1",
+        label="Tier asignado (solo LT3 hasta HT1)",
+        placeholder="Ej: LT3, MT3, HT3, LT2, MT2, HT2, LT1, MT1, HT1",
         min_length=3, max_length=4, required=True,
     )
     resultado_input = discord.ui.TextInput(
@@ -1320,7 +1320,7 @@ class EntregarTierHT3Modal(discord.ui.Modal, title="Entregar Tier — High Test 
         tier_nuevo = self.tier_input.value.strip().upper()
         if tier_nuevo not in TIERS_REQUISITO_HT3:
             return await interaction.response.send_message(
-                f"❌ En High Test solo se asignan tiers de **MT3 para arriba** (`MT3`, `HT3`, `LT2`, `MT2`, `HT2`, `LT1`, `MT1`, `HT1`). Recibido: `{tier_nuevo}`.",
+                f"❌ En High Test solo se asignan tiers de **LT3 para arriba** (`LT3`, `MT3`, `HT3`, `LT2`, `MT2`, `HT2`, `LT1`, `MT1`, `HT1`). Recibido: `{tier_nuevo}`.",
                 ephemeral=True,
             )
 
@@ -1513,7 +1513,7 @@ class SeleccionModalidadHT3Select(discord.ui.Select):
             discord.SelectOption(label=gm_display[:100], value=gm_id[:100], description=f"Rol detectado: {rol_nombre}"[:100])
             for gm_id, gm_display, rol_nombre in opciones_ht3[:25]
         ]
-        super().__init__(placeholder="Elige la modalidad MT3+ a testear...", min_values=1, max_values=1, options=options)
+        super().__init__(placeholder="Elige la modalidad LT3+ a testear...", min_values=1, max_values=1, options=options)
 
     async def callback(self, interaction: discord.Interaction):
         guild = interaction.guild
@@ -1542,7 +1542,7 @@ class SeleccionModalidadHT3Select(discord.ui.Select):
 
         elegido_id = self.values[0]
         if elegido_id not in validos_map:
-            return await interaction.response.edit_message(content="❌ Ya no cumples con el requisito de **MT3+** en esa modalidad.", view=None)
+            return await interaction.response.edit_message(content="❌ Ya no cumples con el requisito de **LT3+** en esa modalidad.", view=None)
 
         ht3_creando.add(user_id)
         try:
@@ -1592,7 +1592,7 @@ class SeleccionModalidadHT3Select(discord.ui.Select):
                     f"• **Jugador:** {interaction.user.mention}\n"
                     f"• **Nick / Región:** `{nick}` (`{region}`)\n"
                     f"• **Modalidad elegida:** **{gm_display}**\n"
-                    f"• **Rol MT3+:** `{rol_nombre}`\n"
+                    f"• **Rol LT3+:** `{rol_nombre}`\n"
                     f"• **Testers habilitados:** {testers_txt}\n"
                     f"• **Cooldown HT3+ (1 semana):** activo hasta <t:{ts_nuevo}:f>\n\n"
                     "Cuando finalice el combate, usa **Entregar Tier** para publicar en `#high-results` y actualizar la web."
@@ -1655,7 +1655,7 @@ class SolicitudHT3View(discord.ui.View):
         opciones_ht3 = obtener_modalidades_ht3_plus(guild, miembro or interaction.user) if guild else []
         if not opciones_ht3:
             return await interaction.response.send_message(
-                "🔒 Acceso denegado: necesitas tener al menos un rol **MT3** o superior (`MT3`, `HT3`, `LT2`, `MT2`, `HT2`, `LT1`, `MT1`, `HT1`) en alguna modalidad.",
+                "🔒 Acceso denegado: necesitas tener al menos un rol **LT3** o superior (`LT3`, `MT3`, `HT3`, `LT2`, `MT2`, `HT2`, `LT1`, `MT1`, `HT1`) en alguna modalidad.",
                 ephemeral=True,
             )
 
@@ -1663,7 +1663,7 @@ class SolicitudHT3View(discord.ui.View):
         await interaction.response.send_message(
             "⚠️ **Advertencia:** solo puedes escoger un **High Test HT3+** de **una sola modalidad**. "
             "Al crear tu sala, se aplicará un **cooldown de 1 semana** y **NO podrás hacer el test HT3+ de ninguna otra modalidad** hasta cumplirlo.\n\n"
-            "👑 Selecciona la modalidad en la que tienes **MT3+** y deseas ser testeado:",
+            "👑 Selecciona la modalidad en la que tienes **LT3+** y deseas ser testeado:",
             view=SeleccionModalidadHT3View(opciones_ht3, categoria_id),
             ephemeral=True,
         )
