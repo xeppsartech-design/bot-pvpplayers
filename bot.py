@@ -55,8 +55,8 @@ TIERS_VALIDOS = [
 ]
 
 HIGH_TIERS = {"HT3", "LT2", "MT2", "HT2", "LT1", "MT1", "HT1"}
-TIERS_MAX_WAITLIST = {"LT5", "MT5", "HT5", "LT4", "MT4", "HT4", "LT3", "MT3"}
 TIERS_REQUISITO_HT3 = {"MT3", "HT3", "LT2", "MT2", "HT2", "LT1", "MT1", "HT1"}
+TIERS_WAITLIST_SELECT = ["LT5", "MT5", "HT5", "LT4", "MT4", "HT4", "LT3", "MT3"]
 REACCIONES_RESULTADO = ["👑", "🔥", "⚔️", "💀", "👏", "🎉"]
 
 intents = discord.Intents.default()
@@ -1100,7 +1100,7 @@ def jugador_tiene_test_activo(guild: discord.Guild, user_id: int) -> discord.Tex
 
 
 # ==========================================
-# MODALES (REGISTRO, TIER NORMAL Y TIER HT3+)
+# MODALES Y SELECTORES (REGISTRO, WAITLIST Y HT3+)
 # ==========================================
 class RegistroModal(discord.ui.Modal, title="Verificar Cuenta"):
     nick_input = discord.ui.TextInput(
@@ -1141,14 +1141,8 @@ class RegistroModal(discord.ui.Modal, title="Verificar Cuenta"):
         else:
             await interaction.followup.send(mensaje, ephemeral=True)
 
-class EntregarTierModal(discord.ui.Modal, title="Entregar Tier"):
-    tier_input = discord.ui.TextInput(
-        label="Tier obtenido (LT5 hasta MT3; HT3+ Admin)",
-        placeholder="Ej: LT5, HT4, LT3, MT3...",
-        min_length=3,
-        max_length=4,
-        required=True,
-    )
+
+class ConfirmarTierModal(discord.ui.Modal, title="Confirmar Tier"):
     prev_input = discord.ui.TextInput(
         label="Previous Rank (opcional, vacío = automático)",
         placeholder="Déjalo vacío para leerlo de la web",
@@ -1156,30 +1150,18 @@ class EntregarTierModal(discord.ui.Modal, title="Entregar Tier"):
         max_length=10,
     )
 
-    def __init__(self, user_id: int, tester_id: int, gamemode_id: str, nick: str, region: str):
-        super().__init__()
+    def __init__(self, user_id: int, tester_id: int, gamemode_id: str, nick: str, region: str, tier_nuevo: str):
+        super().__init__(title=f"Entregar Tier — {tier_nuevo}")
         self.user_id = user_id
         self.tester_id = tester_id
         self.gamemode_id = gamemode_id
         self.nick = nick
         self.region = region
+        self.tier_nuevo = tier_nuevo
 
     async def on_submit(self, interaction: discord.Interaction):
-        tier_nuevo = self.tier_input.value.strip().upper()
+        tier_nuevo = self.tier_nuevo
         tier_ant_manual = self.prev_input.value.strip().upper()
-
-        if tier_nuevo not in TIERS_VALIDOS:
-            return await interaction.response.send_message(
-                f"❌ Tier inválido (`{tier_nuevo}`). Usa uno entre **LT5** y **MT3**.",
-                ephemeral=True,
-            )
-
-        if tier_nuevo not in TIERS_MAX_WAITLIST and not es_staff(interaction.user):
-            return await interaction.response.send_message(
-                "❌ En waitlists normales solo puedes asignar desde **LT5 hasta MT3**. "
-                "Los tiers **HT3 o superiores** se evalúan en la sala **HT3+** o por Staff.",
-                ephemeral=True,
-            )
 
         await interaction.response.defer(ephemeral=True)
         guild = interaction.guild
@@ -1202,7 +1184,9 @@ class EntregarTierModal(discord.ui.Modal, title="Entregar Tier"):
         prev_rank_legible = (
             formatear_nombre_tier(tier_ant_manual)
             if tier_ant_manual
-            else formatear_nombre_tier(await obtener_tier_previo_supabase(self.user_id, nick, gamemode_id, mc_uuid=mc_uuid))
+            else formatear_nombre_tier(
+                await obtener_tier_previo_supabase(self.user_id, nick, gamemode_id, mc_uuid=mc_uuid)
+            )
         )
         rank_earned_legible = formatear_nombre_tier(tier_nuevo)
         web_ok, msg_web = await guardar_tier_supabase(
@@ -1210,15 +1194,14 @@ class EntregarTierModal(discord.ui.Modal, title="Entregar Tier"):
             tier_code=tier_nuevo, mc_uuid=mc_uuid, is_premium=is_premium,
         )
 
-        es_high = tier_nuevo in HIGH_TIERS
-        canal_res = buscar_canal_high_results(guild) if es_high else buscar_canal_por_nombre(guild, "results", excluir="high")
+        canal_res = buscar_canal_por_nombre(guild, "results", excluir="high")
         if not canal_res:
-            msg_discord = f"⚠️ No encontré el canal {'`#high-results`' if es_high else '`#results`'} en el servidor."
+            msg_discord = "⚠️ No encontré el canal `#results` en el servidor."
         else:
             avatar_ref = mc_uuid if (is_premium and mc_uuid) else nick
             embed_res = discord.Embed(
-                title=f"{nick}'s {'High ' if es_high else ''}Test Results {'👑' if es_high else '🏆'}",
-                color=discord.Color.gold() if es_high else COLOR_BLURPLE,
+                title=f"{nick}'s Test Results 🏆",
+                color=COLOR_BLURPLE,
                 timestamp=datetime.now(timezone.utc),
             )
             embed_res.set_thumbnail(url=f"https://mc-heads.net/avatar/{quote(avatar_ref, safe='')}/128")
@@ -1260,6 +1243,41 @@ class EntregarTierModal(discord.ui.Modal, title="Entregar Tier"):
             await canal_test.delete(reason="Test finalizado")
         except Exception:
             pass
+
+
+class SeleccionTierWaitlistSelect(discord.ui.Select):
+    def __init__(self, info: dict):
+        self.info = info
+        options = [
+            discord.SelectOption(label=tier, value=tier, description=formatear_nombre_tier(tier))
+            for tier in TIERS_WAITLIST_SELECT
+        ]
+        super().__init__(
+            placeholder="Elige el tier (LT5 hasta MT3)...",
+            min_values=1,
+            max_values=1,
+            options=options,
+        )
+
+    async def callback(self, interaction: discord.Interaction):
+        tier_elegido = self.values[0]
+        await interaction.response.send_modal(
+            ConfirmarTierModal(
+                user_id=self.info["user_id"],
+                tester_id=interaction.user.id,
+                gamemode_id=self.info["mode"],
+                nick=self.info.get("nick", ""),
+                region=self.info.get("region", ""),
+                tier_nuevo=tier_elegido,
+            )
+        )
+
+
+class SeleccionTierWaitlistView(discord.ui.View):
+    def __init__(self, info: dict):
+        super().__init__(timeout=120)
+        self.add_item(SeleccionTierWaitlistSelect(info))
+
 
 class EntregarTierHT3Modal(discord.ui.Modal, title="Entregar Tier — High Test HT3+"):
     tier_input = discord.ui.TextInput(
@@ -1391,27 +1409,16 @@ class RegistroView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
 
-    @discord.ui.button(
-        label="Verificar Cuenta",
-        style=discord.ButtonStyle.primary,
-        custom_id="reg_abrir_modal",
-    )
+    @discord.ui.button(label="Verificar Cuenta", style=discord.ButtonStyle.primary, custom_id="reg_abrir_modal")
     async def abrir_registro(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.send_modal(RegistroModal())
 
-    @discord.ui.button(
-        label="Ver Perfil",
-        style=discord.ButtonStyle.primary,
-        custom_id="reg_ver_perfil",
-    )
+    @discord.ui.button(label="Ver Perfil", style=discord.ButtonStyle.primary, custom_id="reg_ver_perfil")
     async def ver_perfil(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer(ephemeral=True)
         perfil = await obtener_registro_supabase(interaction.user.id, refrescar_mojang=True)
         if not perfil:
-            return await interaction.followup.send(
-                "ℹ️ Todavía no has verificado tu cuenta. Pulsa **Verificar Cuenta** para empezar.",
-                ephemeral=True,
-            )
+            return await interaction.followup.send("ℹ️ Todavía no has verificado tu cuenta. Pulsa **Verificar Cuenta** para empezar.", ephemeral=True)
         nick, region, es_prem = perfil["username"], perfil["region"], bool(perfil.get("is_premium"))
         tipo = "Premium *(permanente • Auto-Sync activo)*" if es_prem else "No-Premium *(permanente)*"
         avatar_ref = perfil["mc_uuid"] if (es_prem and perfil.get("mc_uuid")) else nick
@@ -1913,8 +1920,10 @@ class TestChannelView(discord.ui.View):
             return await interaction.response.send_message("❌ No encontré información de este test.", ephemeral=True)
         if interaction.user.id != info["tester_id"] and not es_staff(interaction.user):
             return await interaction.response.send_message("❌ Solo el Tester asignado puede entregar el tier.", ephemeral=True)
-        await interaction.response.send_modal(
-            EntregarTierModal(info["user_id"], info["tester_id"], info["mode"], info.get("nick", ""), info.get("region", ""))
+        await interaction.response.send_message(
+            "Selecciona el tier obtenido en la waitlist (**LT5** hasta **MT3**):",
+            view=SeleccionTierWaitlistView(info),
+            ephemeral=True,
         )
 
     @discord.ui.button(label="AFK (6h)", style=discord.ButtonStyle.secondary, custom_id="test_afk")
