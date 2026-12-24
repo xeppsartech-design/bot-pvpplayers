@@ -1101,14 +1101,7 @@ def jugador_tiene_test_activo(guild: discord.Guild, user_id: int) -> discord.Tex
 # ==========================================
 # MODALES (REGISTRO, TIER NORMAL Y TIER HT3+)
 # ==========================================
-class RegistroModal(discord.ui.Modal, title="Verificar Cuenta (Registro Único)"):
-    aviso_input = discord.ui.TextInput(
-        label="⚠️ Registro único (no podrás cambiarlo)",
-        default="CONFIRMO QUE ES MI NICK DEFINITIVO",
-        required=True,
-        min_length=1,
-        max_length=60,
-    )
+class RegistroModal(discord.ui.Modal, title="Verificar Cuenta"):
     nick_input = discord.ui.TextInput(
         label="Username exacto de Minecraft (sin espacios)",
         placeholder="Ej: Notch",
@@ -1128,12 +1121,20 @@ class RegistroModal(discord.ui.Modal, title="Verificar Cuenta (Registro Único)"
         nick = self.nick_input.value.strip()
         region = self.region_input.value.strip().upper()
         if " " in nick:
-            return await interaction.response.send_message("❌ El username de Minecraft no puede llevar espacios.", ephemeral=True)
+            return await interaction.response.send_message(
+                "❌ El username de Minecraft no puede llevar espacios.", ephemeral=True
+            )
         await interaction.response.defer(ephemeral=True)
-        ok, mensaje, es_premium, nick_final, mc_uuid = await registrar_o_actualizar_perfil(interaction.user.id, nick, region)
+        ok, mensaje, es_premium, nick_final, mc_uuid = await registrar_o_actualizar_perfil(
+            interaction.user.id, nick, region
+        )
         if ok:
             avatar_ref = mc_uuid if (es_premium and mc_uuid) else nick_final
-            embed = discord.Embed(title="Cuenta Verificada (Registro Permanente)", description=f"\u200b\n{mensaje}", color=COLOR_ACTIVO)
+            embed = discord.Embed(
+                title="Cuenta Verificada",
+                description=f"\u200b\n{mensaje}",
+                color=COLOR_ACTIVO,
+            )
             embed.set_thumbnail(url=f"https://mc-heads.net/avatar/{quote(avatar_ref, safe='')}/128")
             await interaction.followup.send(embed=embed, ephemeral=True)
         else:
