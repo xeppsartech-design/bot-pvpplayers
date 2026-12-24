@@ -1103,14 +1103,25 @@ def jugador_tiene_test_activo(guild: discord.Guild, user_id: int) -> discord.Tex
 # ==========================================
 class RegistroModal(discord.ui.Modal, title="Verificar Cuenta (Registro Único)"):
     aviso_input = discord.ui.TextInput(
-        label="⚠️ No podrás volver a registrarte (Prem/No-Prem)",
-        default="CONFIRMO QUE ES MI NICK DEFINITIVO", required=True, min_length=1, max_length=60,
+        label="⚠️ Registro único (no podrás cambiarlo)",
+        default="CONFIRMO QUE ES MI NICK DEFINITIVO",
+        required=True,
+        min_length=1,
+        max_length=60,
     )
     nick_input = discord.ui.TextInput(
-        label="Username exacto de Minecraft (sin espacios)", placeholder="Ej: Notch", min_length=2, max_length=20, required=True,
+        label="Username exacto de Minecraft (sin espacios)",
+        placeholder="Ej: Notch",
+        min_length=2,
+        max_length=20,
+        required=True,
     )
     region_input = discord.ui.TextInput(
-        label="Región (SA, NA, EU, AS, OC)", placeholder="Ej: SA", min_length=2, max_length=10, required=True,
+        label="Región (SA, NA, EU, AS, OC)",
+        placeholder="Ej: SA",
+        min_length=2,
+        max_length=10,
+        required=True,
     )
 
     async def on_submit(self, interaction: discord.Interaction):
