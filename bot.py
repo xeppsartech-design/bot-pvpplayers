@@ -43,6 +43,19 @@ MODOS_CONFIG = [
     ("mace", "Mace", ["mace"]),
 ]
 
+MODOS_PING_PANEL = [
+    ("vanilla", "Crystal", "💎", 0),
+    ("sword", "Sword", "⚔️", 0),
+    ("nethpot", "NethPot", "🧪", 0),
+    ("uhc", "UHC", "🍎", 0),
+    ("axe", "Axe", "🪓", 0),
+    ("pot", "Pot", "⚗️", 1),
+    ("smp", "SMP", "🌍", 1),
+    ("mace", "Mace", "🔨", 1),
+    ("spearmace", "Spear Mace", "🔱", 1),
+    ("dsmp", "DSMP", "🔥", 1),
+]
+
 MODOS_SUPABASE = {codigo: nombre for codigo, nombre, _ in MODOS_CONFIG}
 ORDEN_MODOS = [codigo for codigo, _, _ in MODOS_CONFIG]
 REGIONES_VALIDAS = ("SA", "NA", "EU", "AS", "OC")
@@ -143,23 +156,36 @@ def obtener_roles_supervision_ht3(guild: discord.Guild) -> list[discord.Role]:
     ]
 
 
-def buscar_rol_ping_auto(guild: discord.Guild, gamemode_id: str):
-    candidatos = [r for r in guild.roles if "ping" in r.name.lower()]
-    if gamemode_id:
-        keywords = next((kws for cod, _, kws in MODOS_CONFIG if cod == gamemode_id), [])
-        for rol in candidatos:
-            rname = rol.name.lower()
-            if gamemode_id == "smp" and "dsmp" in rname:
-                continue
-            if gamemode_id == "pot" and "neth" in rname:
-                continue
-            if gamemode_id == "mace" and "spear" in rname:
-                continue
-            if any(k in rname for k in keywords):
-                return rol
-    for rol in candidatos:
+def buscar_rol_ping_modalidad(guild: discord.Guild, gamemode_id: str):
+    if not guild or not gamemode_id:
+        return None
+    keywords = next((kws for cod, _, kws in MODOS_CONFIG if cod == gamemode_id), [])
+    for rol in guild.roles:
+        if rol.is_default() or rol.managed:
+            continue
         rname = rol.name.lower()
-        if "waitlist" in rname or "queue" in rname:
+        if "ping" not in rname:
+            continue
+        if gamemode_id == "smp" and "dsmp" in rname:
+            continue
+        if gamemode_id == "pot" and "neth" in rname:
+            continue
+        if gamemode_id == "mace" and "spear" in rname:
+            continue
+        if any(k in rname for k in keywords):
+            return rol
+    return None
+
+
+def buscar_rol_ping_auto(guild: discord.Guild, gamemode_id: str):
+    rol_modo = buscar_rol_ping_modalidad(guild, gamemode_id)
+    if rol_modo:
+        return rol_modo
+    for rol in guild.roles:
+        if rol.is_default() or rol.managed:
+            continue
+        rname = rol.name.lower()
+        if "ping" in rname and ("waitlist" in rname or "queue" in rname):
             return rol
     return None
 
@@ -1002,6 +1028,21 @@ def embed_panel_registro(guild: discord.Guild = None) -> discord.Embed:
     )
 
 
+def embed_panel_pings() -> discord.Embed:
+    return discord.Embed(
+        title="🔔 Notificaciones de Waitlist — Elige tus Modalidades",
+        description=(
+            "\u200b\n"
+            "Selecciona los botones de las modalidades en las que quieres ser testeado.\n"
+            "Cada vez que un Tester abra la waitlist de esa modalidad, **recibirás un ping al instante** para que no te quedes sin cupo.\n\n"
+            "• Pulsa una modalidad para **activar o desactivar** su rol de ping.\n"
+            "• Usa **Activar Todos** si quieres recibir avisos de cualquier modalidad.\n"
+            "• Usa **Quitar Todos** para silenciar todas las notificaciones."
+        ),
+        color=COLOR_BLURPLE,
+    )
+
+
 def embed_panel_ht3() -> discord.Embed:
     return discord.Embed(
         title="👑 Solicitud de Test — HT3 o Superior",
@@ -1401,7 +1442,7 @@ class EntregarTierHT3Modal(discord.ui.Modal, title="Entregar Tier — High Test 
 
 
 # ==========================================
-# VISTAS PERSISTENTES Y MENÚ HT3+
+# VISTAS PERSISTENTES (REGISTRO, PINGS, WAITLIST, HT3+)
 # ==========================================
 class RegistroView(discord.ui.View):
     def __init__(self):
@@ -1427,6 +1468,115 @@ class RegistroView(discord.ui.View):
         )
         embed.set_thumbnail(url=f"https://mc-heads.net/avatar/{quote(avatar_ref, safe='')}/128")
         await interaction.followup.send(embed=embed, ephemeral=True)
+
+
+class BotonPingModalidad(discord.ui.Button):
+    def __init__(self, modo_id: str, modo_display: str, emoji: str, row: int):
+        super().__init__(
+            label=modo_display,
+            emoji=emoji,
+            style=discord.ButtonStyle.primary,
+            custom_id=f"ping_toggle_{modo_id}",
+            row=row,
+        )
+        self.modo_id = modo_id
+        self.modo_display = modo_display
+
+    async def callback(self, interaction: discord.Interaction):
+        guild = interaction.guild
+        miembro = interaction.user
+        if not guild or not isinstance(miembro, discord.Member):
+            return await interaction.response.send_message("❌ Error de servidor.", ephemeral=True)
+
+        rol = buscar_rol_ping_modalidad(guild, self.modo_id)
+        if not rol:
+            return await interaction.response.send_message(
+                f"⚠️ Todavía no existe un rol de ping para **{self.modo_display}** (`Ping {self.modo_display}`). Pide al Staff que ejecute `!panelpings`.",
+                ephemeral=True,
+            )
+
+        try:
+            if rol in miembro.roles:
+                await miembro.remove_roles(rol, reason=f"Desactivó ping de {self.modo_display}")
+                await interaction.response.send_message(
+                    f"🔕 Desactivaste las notificaciones de **{self.modo_display}** ({rol.mention}).",
+                    ephemeral=True,
+                )
+            else:
+                await miembro.add_roles(rol, reason=f"Activó ping de {self.modo_display}")
+                await interaction.response.send_message(
+                    f"🔔 Activaste las notificaciones de **{self.modo_display}** ({rol.mention}). Te avisaremos apenas abra su waitlist.",
+                    ephemeral=True,
+                )
+        except discord.Forbidden:
+            await interaction.response.send_message(
+                f"⚠️ No tengo permisos para gestionar {rol.mention}. Pide al Staff que suba el rol del bot por encima de los roles de Ping.",
+                ephemeral=True,
+            )
+        except Exception as e:
+            await interaction.response.send_message(f"⚠️ Error actualizando rol: `{e}`", ephemeral=True)
+
+
+class PingRolesView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+        for modo_id, modo_display, emoji, fila in MODOS_PING_PANEL:
+            self.add_item(BotonPingModalidad(modo_id, modo_display, emoji, fila))
+
+    @discord.ui.button(label="Activar Todos", emoji="🔔", style=discord.ButtonStyle.success, custom_id="ping_todos_on", row=2)
+    async def activar_todos(self, interaction: discord.Interaction, button: discord.ui.Button):
+        guild, miembro = interaction.guild, interaction.user
+        if not guild or not isinstance(miembro, discord.Member):
+            return await interaction.response.send_message("❌ Error de servidor.", ephemeral=True)
+        await interaction.response.defer(ephemeral=True)
+        roles_modo = [r for m_id, _, _, _ in MODOS_PING_PANEL if (r := buscar_rol_ping_modalidad(guild, m_id))]
+        faltantes = [r for r in roles_modo if r not in miembro.roles]
+        if not faltantes:
+            return await interaction.followup.send("✅ Ya tienes activos todos los roles de ping disponibles.", ephemeral=True)
+        try:
+            await miembro.add_roles(*faltantes, reason="Activó todos los pings de waitlist")
+            await interaction.followup.send(
+                f"🔔 Se activaron **{len(faltantes)}** notificaciones: {', '.join(r.mention for r in faltantes)}.",
+                ephemeral=True,
+            )
+        except discord.Forbidden:
+            await interaction.followup.send("⚠️ No tengo permisos suficientes para asignar los roles de Ping (revisa la jerarquía del bot).", ephemeral=True)
+
+    @discord.ui.button(label="Quitar Todos", emoji="🔕", style=discord.ButtonStyle.danger, custom_id="ping_todos_off", row=2)
+    async def quitar_todos(self, interaction: discord.Interaction, button: discord.ui.Button):
+        guild, miembro = interaction.guild, interaction.user
+        if not guild or not isinstance(miembro, discord.Member):
+            return await interaction.response.send_message("❌ Error de servidor.", ephemeral=True)
+        await interaction.response.defer(ephemeral=True)
+        roles_modo = [r for m_id, _, _, _ in MODOS_PING_PANEL if (r := buscar_rol_ping_modalidad(guild, m_id))]
+        actuales = [r for r in roles_modo if r in miembro.roles]
+        if not actuales:
+            return await interaction.followup.send("ℹ️ No tienes ningún rol de ping activo.", ephemeral=True)
+        try:
+            await miembro.remove_roles(*actuales, reason="Desactivó todos los pings de waitlist")
+            await interaction.followup.send(f"🔕 Se desactivaron **{len(actuales)}** notificaciones de waitlist.", ephemeral=True)
+        except discord.Forbidden:
+            await interaction.followup.send("⚠️ No tengo permisos suficientes para quitar los roles de Ping (revisa la jerarquía del bot).", ephemeral=True)
+
+    @discord.ui.button(label="Mis Pings", emoji="📋", style=discord.ButtonStyle.secondary, custom_id="ping_ver_mios", row=2)
+    async def ver_mios(self, interaction: discord.Interaction, button: discord.ui.Button):
+        guild, miembro = interaction.guild, interaction.user
+        if not guild or not isinstance(miembro, discord.Member):
+            return await interaction.response.send_message("❌ Error de servidor.", ephemeral=True)
+        activos = [
+            f"• **{disp}:** {rol.mention}"
+            for m_id, disp, _, _ in MODOS_PING_PANEL
+            if (rol := buscar_rol_ping_modalidad(guild, m_id)) and rol in miembro.roles
+        ]
+        if not activos:
+            return await interaction.response.send_message(
+                "ℹ️ Todavía no tienes ninguna notificación de waitlist activa. Pulsa cualquier modalidad arriba para activarla.",
+                ephemeral=True,
+            )
+        await interaction.response.send_message(
+            f"🔔 **Tus notificaciones activas ({len(activos)}):**\n" + "\n".join(activos),
+            ephemeral=True,
+        )
 
 
 class HT3ChannelView(discord.ui.View):
@@ -1803,7 +1953,8 @@ class WaitlistView(discord.ui.View):
         )
         await actualizar_paneles_cola(guild, canal)
         await guardar_db(guild)
-        await interaction.followup.send(f"✅ Queue de **{modo_display}** abierta. Panel en {ch_testers.mention}.", ephemeral=True)
+        nota_ping = f" Se notificó a {rol_ping.mention}." if rol_ping else " ⚠️ Sin rol de ping detectado (ejecuta `!panelpings` o `!setping`)."
+        await interaction.followup.send(f"✅ Queue de **{modo_display}** abierta. Panel en {ch_testers.mention}.{nota_ping}", ephemeral=True)
 
     @discord.ui.button(label="Cerrar Queue", style=discord.ButtonStyle.secondary, custom_id="wl_cerrar")
     async def cerrar_queue(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -2083,6 +2234,49 @@ async def registro(ctx: commands.Context):
     except Exception:
         pass
     await ctx.channel.send(embed=embed_panel_registro(ctx.guild), view=RegistroView())
+
+
+@bot.command()
+async def panelpings(ctx: commands.Context):
+    if not es_staff(ctx.author):
+        return await ctx.send("❌ No tienes permisos para usar `!panelpings`.")
+    try:
+        await ctx.message.delete()
+    except Exception:
+        pass
+
+    creados = []
+    error_perm = False
+    for modo_id, modo_display, _, _ in MODOS_PING_PANEL:
+        if not buscar_rol_ping_modalidad(ctx.guild, modo_id):
+            try:
+                nuevo = await ctx.guild.create_role(
+                    name=f"Ping {modo_display}",
+                    mentionable=False,
+                    reason="Auto-creación de roles de ping para waitlists",
+                )
+                creados.append(nuevo.name)
+            except discord.Forbidden:
+                error_perm = True
+                break
+            except Exception:
+                pass
+
+    await ctx.channel.send(embed=embed_panel_pings(), view=PingRolesView())
+    if creados:
+        aviso = await ctx.channel.send(f"✅ Se crearon automáticamente **{len(creados)}** rol(es): `{'`, `'.join(creados)}`.")
+        await asyncio.sleep(10)
+        try:
+            await aviso.delete()
+        except Exception:
+            pass
+    elif error_perm:
+        aviso = await ctx.channel.send("⚠️ No pude crear los roles de ping faltantes (revisa que el bot tenga permiso de **Gestionar roles**).")
+        await asyncio.sleep(10)
+        try:
+            await aviso.delete()
+        except Exception:
+            pass
 
 
 @bot.command()
@@ -2432,7 +2626,7 @@ async def debug(ctx: commands.Context):
     embed.add_field(name="Canales Results", value=f"Results: {ch_res.mention if ch_res else '❌'}\nHigh: {ch_high.mention if ch_high else '❌ Crea `#high-results`'}", inline=True)
     embed.add_field(name="Supabase & Auto-Sync", value=f"DB: {'✅' if (SUPABASE_URL and SUPABASE_KEY) else '❌'} | Sync: {'✅' if sincronizar_premium_loop.is_running() else '⚠️'} ({SYNC_PREMIUM_HORAS}h)", inline=True)
     embed.add_field(name="Blacklist / Colas", value=f"Baneados: `{len(db_data['banned'])}` | Abiertas: `{len(waitlists_abiertas)}`", inline=True)
-    embed.add_field(name="Permisos Bot", value=f"Canales: {'✅' if perms.manage_channels else '❌'} | Roles: {'✅' if perms.manage_roles else '❌'} | Reacciones: {'✅' if perms.add_reactions else '❌'}", inline=False)
+    embed.add_field(name="Permisos Bot", value=f"Canales: {'✅' if perms.manage_channels else '❌'} | Roles: {'✅' if perms.manage_roles else '❌'} | Mencionar: {'✅' if perms.mention_everyone else '❌'} | Reacciones: {'✅' if perms.add_reactions else '❌'}", inline=False)
     await ctx.send(embed=embed)
 
 
@@ -2443,6 +2637,7 @@ async def debug(ctx: commands.Context):
 async def on_ready():
     if not getattr(bot, "views_loaded", False):
         bot.add_view(RegistroView())
+        bot.add_view(PingRolesView())
         bot.add_view(WaitlistView())
         bot.add_view(TesterQueueView())
         bot.add_view(TestChannelView())
