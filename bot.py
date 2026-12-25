@@ -45,6 +45,7 @@ MODOS_CONFIG = [
 
 MODOS_SUPABASE = {codigo: nombre for codigo, nombre, _ in MODOS_CONFIG}
 ORDEN_MODOS = [codigo for codigo, _, _ in MODOS_CONFIG]
+REGIONES_VALIDAS = ("SA", "NA", "EU", "AS", "OC")
 
 TIERS_VALIDOS = [
     "HT1", "MT1", "LT1", "HT2", "MT2", "LT2",
@@ -76,6 +77,13 @@ tester_a_waitlist = {}
 tests_activos = {}
 ht3_creando: set[int] = set()
 db_lock = asyncio.Lock()
+
+
+def normalizar_region(region: str | None) -> str:
+    txt = (region or "").strip().upper()
+    if txt in REGIONES_VALIDAS:
+        return txt
+    return next((r for r in REGIONES_VALIDAS if r in txt), "NA")
 
 
 def detectar_modalidad(nombre_canal: str):
@@ -676,6 +684,7 @@ async def sincronizar_nicks_premium(guild_log: discord.Guild = None):
 async def registrar_o_actualizar_perfil(user_id: int, nick: str, region: str):
     if not SUPABASE_URL or not SUPABASE_KEY:
         return False, "⚠️ El bot no tiene configurado `SUPABASE_KEY` en Render.", False, nick, None
+    region = normalizar_region(region)
     discord_str = str(user_id)
     headers_rep = headers_supabase(prefer="return=representation")
     headers_upsert = headers_supabase(prefer="resolution=merge-duplicates,return=representation")
@@ -806,6 +815,7 @@ async def guardar_tier_supabase(
 ):
     if not SUPABASE_URL or not SUPABASE_KEY:
         return False, "⚠️ Falta configurar `SUPABASE_KEY` en Render (no se actualizó la web)."
+    region = normalizar_region(region)
     discord_str = str(user_id)
     headers_rep = headers_supabase(prefer="return=representation")
     headers_upsert = headers_supabase(prefer="resolution=merge-duplicates,return=representation")
@@ -982,7 +992,7 @@ def embed_panel_registro(guild: discord.Guild = None) -> discord.Embed:
             "Al verificar tu cuenta, quedarás habilitado para entrar a cualquier canal de waitlist.\n"
             "Las cuentas Premium se detectan automáticamente y actualizan su nick solas en la web.\n"
             "Si obtienes **HT3 o superior**, tu resultado se publicará en **High Results**.\n\n"
-            "• **Región:** debe ser la región del servidor en la que deseas ser testeado (`SA`, `NA`, `EU`).\n\n"
+            "• **Región:** escribe **solo una** región válida (`SA`, `NA`, `EU`, `AS`, `OC`).\n\n"
             "• **Username:** debe ser el nick exacto de la cuenta de Minecraft con la que harás el test.\n\n"
             "⚠️ **REGISTRO ÚNICO Y PERMANENTE:** una vez enviado el formulario, **NO podrás volver a registrarte** "
             "(aplica tanto para cuentas **Premium** como **No-Premium**). Escribe tu nick exacto.\n\n"
@@ -1119,8 +1129,8 @@ class RegistroModal(discord.ui.Modal, title="Verificar Cuenta"):
         placeholder="Ej: Notch", min_length=2, max_length=20, required=True,
     )
     region_input = discord.ui.TextInput(
-        label="Región (SA, NA, EU, AS, OC)",
-        placeholder="Ej: SA", min_length=2, max_length=10, required=True,
+        label="Región (SOLO UNA: SA, NA, EU, AS, OC)",
+        placeholder="Ej: NA", min_length=2, max_length=2, required=True,
     )
 
     async def on_submit(self, interaction: discord.Interaction):
@@ -1129,6 +1139,11 @@ class RegistroModal(discord.ui.Modal, title="Verificar Cuenta"):
         if " " in nick:
             return await interaction.response.send_message(
                 "❌ El username de Minecraft no puede llevar espacios.", ephemeral=True
+            )
+        if region not in REGIONES_VALIDAS:
+            return await interaction.response.send_message(
+                "❌ Región inválida. Escribe **solo una** de estas: `SA`, `NA`, `EU`, `AS` u `OC` (sin barras ni espacios).",
+                ephemeral=True,
             )
         await interaction.response.defer(ephemeral=True)
         ok, mensaje, es_premium, nick_final, mc_uuid = await registrar_o_actualizar_perfil(
@@ -1165,7 +1180,7 @@ class ConfirmarTierModal(discord.ui.Modal, title="Confirmar Tier"):
 
         perfil = await obtener_registro_supabase(self.user_id, refrescar_mojang=True)
         nick = perfil["username"] if perfil else self.nick
-        region = perfil["region"] if perfil else self.region
+        region = normalizar_region(perfil["region"] if perfil else self.region)
         mc_uuid = perfil.get("mc_uuid") if perfil else None
         is_premium = bool(perfil.get("is_premium")) if perfil else False
 
@@ -1315,7 +1330,7 @@ class EntregarTierHT3Modal(discord.ui.Modal, title="Entregar Tier — High Test 
                 ephemeral=True,
             )
 
-        nick, region = perfil["username"], perfil["region"]
+        nick, region = perfil["username"], normalizar_region(perfil["region"])
         mc_uuid, is_premium = perfil.get("mc_uuid"), bool(perfil.get("is_premium"))
 
         web_ok, msg_web = await guardar_tier_supabase(
